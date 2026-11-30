@@ -586,6 +586,83 @@ describe("dashboard", () => {
     wrapper.unmount();
   });
 
+  test("ignores IME composition Enter and Escape in inline edits and deep search", async () => {
+    const wrapper = mount(App, { attachTo: document.body });
+    await flushPromises();
+    const row = wrapper.get("tbody tr.row");
+
+    const dispatchKey = (el: HTMLElement, key: string, opts: { isComposing?: boolean; keyCode?: number; timeStamp?: number } = {}) => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, isComposing: opts.isComposing ?? false });
+      if (opts.keyCode !== undefined) Object.defineProperty(event, "keyCode", { value: opts.keyCode });
+      if (opts.timeStamp !== undefined) Object.defineProperty(event, "timeStamp", { value: opts.timeStamp });
+      el.dispatchEvent(event);
+      return event;
+    };
+    const dispatchComp = (el: HTMLElement, type: "compositionstart" | "compositionend", timeStamp?: number) => {
+      const event = new CompositionEvent(type, { bubbles: true });
+      if (timeStamp !== undefined) Object.defineProperty(event, "timeStamp", { value: timeStamp });
+      el.dispatchEvent(event);
+      return event;
+    };
+
+    // 1-4: star_note inline edit
+    await row.get(".note-slot").trigger("click");
+    const note = row.get<HTMLInputElement>("input[aria-label='备注']");
+    await note.setValue("中文备注");
+    // 1. isComposing: true on Enter
+    dispatchKey(note.element, "Enter", { isComposing: true });
+    await flushPromises();
+    expect(row.find("input[aria-label='备注']").exists()).toBe(true);
+    expect(fetchMock.mock.calls.some(([url]) => url === "/star")).toBe(false);
+    // 2. keyCode: 229 on Enter
+    dispatchKey(note.element, "Enter", { keyCode: 229 });
+    await flushPromises();
+    expect(row.find("input[aria-label='备注']").exists()).toBe(true);
+    // 3. compositionstart -> Enter -> compositionend -> immediate WebKit Enter (<30ms)
+    dispatchComp(note.element, "compositionstart", 1000);
+    dispatchKey(note.element, "Enter", { timeStamp: 1005 });
+    // 4. Escape while composing does not cancel editing
+    dispatchKey(note.element, "Escape", { timeStamp: 1006 });
+    await flushPromises();
+    expect(row.find("input[aria-label='备注']").exists()).toBe(true);
+    dispatchComp(note.element, "compositionend", 1010);
+    dispatchKey(note.element, "Enter", { timeStamp: 1020 });
+    await flushPromises();
+    expect(row.find("input[aria-label='备注']").exists()).toBe(true);
+    expect(fetchMock.mock.calls.some(([url]) => url === "/star")).toBe(false);
+    // Subsequent normal Enter (>30ms after compositionend) commits and exits editing
+    dispatchKey(note.element, "Enter", { timeStamp: 1100 });
+    await flushPromises();
+    expect(row.find("input[aria-label='备注']").exists()).toBe(false);
+    expect(fetchMock).toHaveBeenCalledWith("/star", expect.objectContaining({ body: expect.stringContaining('"note":"中文备注"') }));
+
+    // Also verify name inline edit ignores isComposing Enter
+    await row.get(".nm").trigger("click");
+    const nameInput = row.get<HTMLInputElement>("input[aria-label='名称']");
+    await nameInput.setValue("中文标题");
+    dispatchKey(nameInput.element, "Enter", { isComposing: true });
+    await flushPromises();
+    expect(row.find("input[aria-label='名称']").exists()).toBe(true);
+    expect(fetchMock.mock.calls.some(([url]) => url === "/rename")).toBe(false);
+    dispatchKey(nameInput.element, "Enter", { timeStamp: 2000 });
+    await flushPromises();
+    expect(row.find("input[aria-label='名称']").exists()).toBe(false);
+    expect(fetchMock).toHaveBeenCalledWith("/rename", expect.objectContaining({ body: expect.stringContaining('"name":"中文标题"') }));
+
+    // 5. #q deep search ignores isComposing Enter
+    await wrapper.get("#searchModeDeep").trigger("click");
+    const q = wrapper.get<HTMLInputElement>("#q");
+    await q.setValue("中文");
+    dispatchKey(q.element, "Enter", { isComposing: true });
+    await flushPromises();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).startsWith("/api/search"))).toBe(false);
+    dispatchKey(q.element, "Enter", { timeStamp: 3000 });
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledWith("/api/search?q=%E4%B8%AD%E6%96%87");
+
+    wrapper.unmount();
+  });
+
   test("preserves Python search scope, custom menu keyboard behavior, and edit cancellation", async () => {
     vi.useFakeTimers();
     const wrapper = mount(App, { attachTo: document.body });

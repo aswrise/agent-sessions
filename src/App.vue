@@ -545,8 +545,32 @@ async function finishEdit(row: SessionView, field: Editing["field"], save: boole
   await persist(row, route, body, () => { row[field] = value; }, success);
 }
 
+let imeComposing = false;
+let imeEndedAt = 0;
+
+function onCompositionStart(): void {
+  imeComposing = true;
+}
+
+function onCompositionEnd(event: CompositionEvent): void {
+  imeComposing = false;
+  imeEndedAt = event.timeStamp;
+}
+
+function isImeEvent(event: KeyboardEvent): boolean {
+  return event.isComposing || event.keyCode === 229 || imeComposing
+    || (imeEndedAt > 0 && event.timeStamp >= imeEndedAt && event.timeStamp - imeEndedAt < 30);
+}
+
+function searchEnter(event: KeyboardEvent): void {
+  if (isImeEvent(event)) return;
+  event.preventDefault();
+  void runDeepSearch();
+}
+
 function editKeydown(row: SessionView, field: Editing["field"], event: KeyboardEvent): void {
   event.stopPropagation();
+  if (isImeEvent(event)) return;
   if (event.key === "Enter") { event.preventDefault(); void finishEdit(row, field, true); }
   else if (event.key === "Escape") { event.preventDefault(); void finishEdit(row, field, false); }
 }
@@ -860,6 +884,7 @@ function toggleTheme(): void {
 }
 
 function keydown(event: KeyboardEvent): void {
+  if (isImeEvent(event)) return;
   const editingControl = ["INPUT", "TEXTAREA", "SELECT"].includes((event.target as HTMLElement).tagName);
   if (event.key === "/" && !editingControl) {
     event.preventDefault();
@@ -929,7 +954,7 @@ onBeforeUnmount(() => {
       </div>
       <label class="searchbox">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m16.5 16.5 4 4" /></svg>
-        <input id="q" v-model="keyword" type="search" :placeholder="searchMode === 'deep' ? '搜索完整 Transcript，按 Enter…' : '搜索名称、备注、首条消息或 Session ID…'" aria-label="搜索会话" @keydown.enter.prevent="runDeepSearch" />
+        <input id="q" v-model="keyword" type="search" :placeholder="searchMode === 'deep' ? '搜索完整 Transcript，按 Enter…' : '搜索名称、备注、首条消息或 Session ID…'" aria-label="搜索会话" @compositionstart="onCompositionStart" @compositionend="onCompositionEnd" @keydown.enter="searchEnter($event)" />
         <kbd aria-hidden="true">/</kbd>
       </label>
       <button v-if="searchMode === 'deep'" id="deepSearch" type="button" class="f act" :disabled="deepSearching || !keyword.trim()" @click="runDeepSearch">{{ deepSearching ? "检索中…" : "检索" }}</button>
@@ -1012,12 +1037,12 @@ onBeforeUnmount(() => {
                 <span v-if="row.source_kind === 'archive'" class="source-label" :title="`${row.source_id}/${row.root_id} · ${row.session_id}`">{{ row.source_label }}{{ row.source_scope ? ` · ${row.source_scope}` : '' }}</span>
                 <span v-if="copies(row).length > 1" class="source-label">{{ sourceCopy.copies(copies(row).length) }}</span>
                 <span class="nm" :aria-disabled="row.source_kind === 'archive'" :title="row.source_kind === 'archive' ? sourceCopy.readonlyName : undefined" @mousedown="hidePreview" @click.stop="startEdit(row, 'name')">
-                  <input v-if="editing?.id === row.id && editing.field === 'name'" v-model="editValue" class="cell-input" :data-edit="`${row.id}:name`" aria-label="名称" @click.stop @keydown="editKeydown(row, 'name', $event)" @blur="finishEdit(row, 'name', true)" />
+                  <input v-if="editing?.id === row.id && editing.field === 'name'" v-model="editValue" class="cell-input" :data-edit="`${row.id}:name`" aria-label="名称" @click.stop @compositionstart="onCompositionStart" @compositionend="onCompositionEnd" @keydown="editKeydown(row, 'name', $event)" @blur="finishEdit(row, 'name', true)" />
                   <span v-else class="name-text" @mouseenter="previewSession(row, $event)" @mouseleave="schedulePreviewHide">{{ row.name || (compact ? row.first_msg || row.session_id || row.id : '未命名会话') }}</span>
                 </span>
                 <span v-if="resumeCopyBlocked(row)" class="resume-blocked" :title="resumeBlockedReason(row)">恢复已禁用</span>
                 <span class="note-slot" :title="row.star_note || '添加备注'" @mousedown="hidePreview" @click.stop="startEdit(row, 'star_note')">
-                  <input v-if="editing?.id === row.id && editing.field === 'star_note'" v-model="editValue" class="cell-input" :data-edit="`${row.id}:star_note`" aria-label="备注" @click.stop @keydown="editKeydown(row, 'star_note', $event)" @blur="finishEdit(row, 'star_note', true)" />
+                  <input v-if="editing?.id === row.id && editing.field === 'star_note'" v-model="editValue" class="cell-input" :data-edit="`${row.id}:star_note`" aria-label="备注" @click.stop @compositionstart="onCompositionStart" @compositionend="onCompositionEnd" @keydown="editKeydown(row, 'star_note', $event)" @blur="finishEdit(row, 'star_note', true)" />
                   <template v-else>{{ row.star_note }}</template>
                 </span>
               </div>
