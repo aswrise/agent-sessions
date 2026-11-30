@@ -1210,3 +1210,240 @@ describe("Claude resume service settings", () => {
   });
 
 });
+
+describe("detail reading view", () => {
+  const richRow: SessionView = { ...makeRow(1), id: "rich-detail", name: "详情排版验证", model: "claude-opus-4-6" };
+  const richTranscript: TranscriptView = {
+    ...richRow,
+    messages: [
+      { role: "user", text: "第一轮问题\n带换行预览", timestamp: "" },
+      { role: "assistant", text: "正在读取配置文件。", timestamp: "" },
+      { role: "assistant", text: "已经定位到入口模块，继续分析。", timestamp: "" },
+      { role: "assistant", text: "第一轮最终回答，详细说明了完整的排查结论与修复建议。".repeat(4), timestamp: "" },
+      { role: "user", text: "第二轮：给一个表格和代码示例", timestamp: "" },
+      {
+        role: "assistant",
+        text: "| 列A | 列B |\n| --- | --- |\n| 11-02 | 说明 |\n\n```ts\nconst answer = 42;\n```",
+        timestamp: "",
+      },
+    ],
+  };
+
+  function serveRichDetail(transcript: TranscriptView = richTranscript): void {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/settings") return response(savedSettings);
+      if (url.startsWith("/api/sessions")) return response({ generatedAt: new Date(0).toISOString(), home: "/home/fixture", sessions: [richRow] });
+      if (url.startsWith("/api/session?")) return response(transcript);
+      return response({ ok: true });
+    });
+  }
+
+  test("groups turns, collapses leading short progress notes, and hides the brand header in detail view", async () => {
+    serveRichDetail();
+    const wrapper = mount(App, { attachTo: document.body });
+    await flushPromises();
+    expect(wrapper.find(".brand").exists()).toBe(true);
+
+    await wrapper.get("[aria-label='打开详情页']").trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find(".brand").exists()).toBe(false);
+    expect(wrapper.findAll(".turn-card")).toHaveLength(2);
+    expect(wrapper.findAll(".detail-nav-item").map((item) => item.find(".detail-nav-text").text())).toEqual([
+      "第一轮问题 带换行预览",
+      "第二轮：给一个表格和代码示例",
+    ]);
+
+    const progressBtn = wrapper.get(".turn-progress-btn");
+    expect(progressBtn.text()).toContain("▸ 2 条过程记录");
+    expect(progressBtn.attributes("aria-expanded")).toBe("false");
+    expect(wrapper.find(".turn-progress-list").exists()).toBe(false);
+
+    await progressBtn.trigger("click");
+    expect(progressBtn.text()).toContain("▾ 2 条过程记录");
+    expect(progressBtn.attributes("aria-expanded")).toBe("true");
+    expect(wrapper.get(".turn-progress-list").text()).toContain("正在读取配置文件。");
+    expect(wrapper.get(".turn-progress-list").text()).toContain("已经定位到入口模块，继续分析。");
+
+    await wrapper.get("[aria-label='返回列表']").trigger("click");
+    await flushPromises();
+    expect(wrapper.find("#list").exists()).toBe(true);
+    expect(wrapper.find(".brand").exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  test("filters turns via outline search and clears search on Escape without leaving detail view", async () => {
+    serveRichDetail();
+    const wrapper = mount(App, { attachTo: document.body });
+    await flushPromises();
+    await wrapper.get("[aria-label='打开详情页']").trigger("click");
+    await flushPromises();
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "/" }));
+    expect(document.activeElement?.id).toBe("detailSearch");
+
+    const search = wrapper.get<HTMLInputElement>("#detailSearch");
+    await search.setValue("answer = 42");
+    expect(wrapper.findAll(".turn-card")).toHaveLength(1);
+    expect(wrapper.findAll(".detail-nav-item")).toHaveLength(1);
+    expect(wrapper.get(".turn-card").attributes("id")).toBe("turn-2");
+
+    await search.setValue("不存在的关键词");
+    expect(wrapper.findAll(".turn-card")).toHaveLength(0);
+    expect(wrapper.get(".detail-turns .empty").text()).toBe("无匹配内容");
+    expect(wrapper.get(".detail-nav-empty").text()).toBe("无匹配");
+
+    search.element.focus();
+    await search.trigger("keydown", { key: "Escape" });
+    await flushPromises();
+    expect(search.element.value).toBe("");
+    expect(wrapper.find("#detail").exists()).toBe(true);
+    expect(wrapper.findAll(".turn-card")).toHaveLength(2);
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await flushPromises();
+    expect(wrapper.find("#list").exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  test("collapses and expands the outline rail via toggle button and [ shortcut with persistence", async () => {
+    serveRichDetail();
+    const wrapper = mount(App, { attachTo: document.body });
+    await flushPromises();
+    await wrapper.get("[aria-label='打开详情页']").trigger("click");
+    await flushPromises();
+
+    const shell = wrapper.get(".detail-shell");
+    const toggle = wrapper.get("[aria-label='切换目录']");
+    expect(shell.classes()).not.toContain("rail-collapsed");
+    expect(toggle.attributes("aria-pressed")).toBe("true");
+
+    await toggle.trigger("click");
+    expect(shell.classes()).toContain("rail-collapsed");
+    expect(toggle.attributes("aria-pressed")).toBe("false");
+    expect(localStorage.getItem("detail_rail_collapsed")).toBe("1");
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "[" }));
+    await flushPromises();
+    expect(shell.classes()).not.toContain("rail-collapsed");
+    expect(localStorage.getItem("detail_rail_collapsed")).toBe("0");
+
+    const search = wrapper.get<HTMLInputElement>("#detailSearch");
+    search.element.focus();
+    await search.trigger("keydown", { key: "[" });
+    await flushPromises();
+    expect(shell.classes()).not.toContain("rail-collapsed");
+    wrapper.unmount();
+  });
+
+  test("renders table scroll wrapper and hover code-copy button that copies code text", async () => {
+    vi.useFakeTimers();
+    serveRichDetail();
+    const wrapper = mount(App, { attachTo: document.body });
+    await flushPromises();
+    await wrapper.get("[aria-label='打开详情页']").trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find("#detail .prose .md-table-wrap > table").exists()).toBe(true);
+    expect(wrapper.find("#detail .prose .code-head").exists()).toBe(false);
+    expect(wrapper.find("#detail .prose .code-lang").exists()).toBe(false);
+
+    const copyCodeBtn = wrapper.get("#detail .prose .code-block [data-copy-code]");
+    expect(copyCodeBtn.attributes("aria-label")).toBe("复制代码");
+    await copyCodeBtn.trigger("click");
+    await flushPromises();
+
+    expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith("const answer = 42;\n");
+    expect(copyCodeBtn.classes()).toContain("copied");
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(copyCodeBtn.classes()).not.toContain("copied");
+    wrapper.unmount();
+  });
+
+  test("auto-collapses teammate, task, and compaction prompts by default while keeping human messages expanded", async () => {
+    const transcript: TranscriptView = {
+      ...richRow,
+      messages: [
+        {
+          role: "user",
+          text: 'Another Claude session sent a message:\n<teammate-message teammate_id="eval-pi" color="yellow" summary="pi 评估报告完成">\n详细评估内容\n</teammate-message>',
+          timestamp: "",
+        },
+        { role: "assistant", text: "收到 pi 评估结论。", timestamp: "" },
+        {
+          role: "user",
+          text: "<task-notification>\n<task-id>t1</task-id>\n<summary>Background build done</summary>\n</task-notification>",
+          timestamp: "",
+        },
+        { role: "assistant", text: "已确认后台任务完成。", timestamp: "" },
+        {
+          role: "user",
+          text: "“\n\n<pasted_content id=\"e05f\">\n这是人类手动粘贴的真实提问",
+          timestamp: "",
+        },
+        { role: "assistant", text: "明白，直接按你的问题回答。", timestamp: "" },
+      ],
+    };
+    serveRichDetail(transcript);
+    const wrapper = mount(App, { attachTo: document.body });
+    await flushPromises();
+    await wrapper.get("[aria-label='打开详情页']").trigger("click");
+    await flushPromises();
+
+    expect(wrapper.findAll(".detail-nav-item").map((item) => item.find(".detail-nav-text").text())).toEqual([
+      "协同消息 · eval-pi：pi 评估报告完成",
+      "任务通知 · Background build done",
+      "“ <pasted_content id=\"e05f\"> 这是人类手动粘贴的真实提问",
+    ]);
+
+    const cards = wrapper.findAll(".turn-card");
+    expect(cards[0]!.find(".turn-system-btn").text()).toContain("协同消息 · eval-pi：pi 评估报告完成");
+    expect(cards[0]!.find(".turn-system-body").exists()).toBe(false);
+    expect(cards[0]!.find(".turn-reply").text()).toContain("收到 pi 评估结论。");
+
+    await cards[0]!.get(".turn-system-btn").trigger("click");
+    expect(cards[0]!.find(".turn-system-body").text()).toContain("详细评估内容");
+
+    expect(cards[1]!.find(".turn-system-btn").text()).toContain("任务通知 · Background build done");
+    expect(cards[1]!.find(".turn-system-body").exists()).toBe(false);
+
+    expect(cards[2]!.find(".turn-system-btn").exists()).toBe(false);
+    expect(cards[2]!.find(".turn-prompt").text()).toContain("这是人类手动粘贴的真实提问");
+    wrapper.unmount();
+  });
+
+  test("defaults reading width to 880px and supports drag resizing with persistence and double-click reset", async () => {
+    const prevWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1440 });
+    serveRichDetail();
+    const wrapper = mount(App, { attachTo: document.body });
+    try {
+      await flushPromises();
+      await wrapper.get("[aria-label='打开详情页']").trigger("click");
+      await flushPromises();
+
+      const detailEl = wrapper.get("#detail");
+      expect(detailEl.attributes("style")).toContain("--detail-width: 880px");
+
+      const handle = wrapper.get(".detail-resize-handle");
+      await handle.trigger("pointerdown", { clientX: 1000 });
+      window.dispatchEvent(new PointerEvent("pointermove", { clientX: 1060 }));
+      await flushPromises();
+      window.dispatchEvent(new PointerEvent("pointerup"));
+      await flushPromises();
+
+      const persisted = Number(localStorage.getItem("detail_content_width"));
+      expect(persisted).toBeGreaterThan(880);
+      expect(detailEl.attributes("style")).toContain(`--detail-width: ${persisted}px`);
+
+      await handle.trigger("dblclick");
+      await flushPromises();
+      expect(detailEl.attributes("style")).toContain("--detail-width: 880px");
+      expect(localStorage.getItem("detail_content_width")).toBeNull();
+    } finally {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: prevWidth });
+      wrapper.unmount();
+    }
+  });
+});

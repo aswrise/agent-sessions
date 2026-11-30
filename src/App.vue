@@ -4,6 +4,12 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { compareModels, shortModel } from "./models.ts";
 import { sourceCopy } from "./sourceCopy.ts";
 import {
+  CHECK_CODE_ICON_SVG,
+  COPY_CODE_ICON_SVG,
+  enhanceMarkdownHtml,
+  groupTranscriptTurns,
+} from "./transcript.ts";
+import {
   isTool,
   parseDashboardSettings,
   type DashboardSettings,
@@ -102,6 +108,180 @@ const pending = ref(new Set<string>());
 const copiedPathId = ref("");
 const detail = ref<TranscriptView>();
 const detailLoading = ref(false);
+const DEFAULT_DETAIL_WIDTH = 880;
+const MIN_DETAIL_WIDTH = 560;
+const MAX_DETAIL_WIDTH = 1600;
+
+function savedDetailWidth(): number {
+  const raw = Number(localStorage.getItem("detail_content_width"));
+  return Number.isFinite(raw) && raw >= MIN_DETAIL_WIDTH && raw <= MAX_DETAIL_WIDTH
+    ? Math.round(raw)
+    : DEFAULT_DETAIL_WIDTH;
+}
+
+const detailFilter = ref("");
+const detailRailCollapsed = ref(localStorage.getItem("detail_rail_collapsed") === "1");
+const detailContentWidth = ref(savedDetailWidth());
+const resizingDetail = ref(false);
+const activeTurnId = ref("");
+const expandedProgress = ref(new Set<number>());
+const expandedSystemPrompts = ref(new Set<number>());
+const detailTurns = computed(() =>
+  detail.value
+    ? groupTranscriptTurns(detail.value.messages, (text) => enhanceMarkdownHtml(markdown.render(text)))
+    : [],
+);
+const filteredDetailTurns = computed(() => {
+  const q = detailFilter.value.trim().toLowerCase();
+  if (!q) return detailTurns.value;
+  return detailTurns.value.filter((turn) => turn.searchText.includes(q));
+});
+const detailShellElement = ref<HTMLElement>();
+const detailContentElement = ref<HTMLElement>();
+let turnObserver: IntersectionObserver | undefined;
+let stopDetailResizeListeners: (() => void) | undefined;
+const codeCopyTimers = new Map<HTMLButtonElement, ReturnType<typeof setTimeout>>();
+let detailRequest = 0;
+
+function disconnectTurnObserver(): void {
+  turnObserver?.disconnect();
+  turnObserver = undefined;
+}
+
+function observeDetailTurns(): void {
+  disconnectTurnObserver();
+  const turns = filteredDetailTurns.value;
+  if (!turns.length) {
+    activeTurnId.value = "";
+    return;
+  }
+  if (!turns.some((turn) => turn.anchorId === activeTurnId.value)) {
+    activeTurnId.value = turns[0]!.anchorId;
+  }
+  if (typeof IntersectionObserver === "undefined" || !detailShellElement.value) return;
+  turnObserver = new IntersectionObserver(
+    (entries) => {
+      const visible = entries
+        .filter((entry) => entry.isIntersecting)
+        .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+      const first = visible[0];
+      if (first?.target.id) activeTurnId.value = first.target.id;
+    },
+    { rootMargin: "-70px 0px -65% 0px", threshold: 0 },
+  );
+  for (const el of detailShellElement.value.querySelectorAll(".turn-card")) {
+    turnObserver.observe(el);
+  }
+}
+
+watch(filteredDetailTurns, () => {
+  void nextTick(observeDetailTurns);
+});
+
+function toggleDetailRail(): void {
+  const y = window.scrollY;
+  detailRailCollapsed.value = !detailRailCollapsed.value;
+  localStorage.setItem("detail_rail_collapsed", detailRailCollapsed.value ? "1" : "0");
+  void nextTick(() => {
+    try { window.scrollTo(0, y); } catch {}
+  });
+}
+
+function toggleTurnProgress(turnNumber: number): void {
+  const next = new Set(expandedProgress.value);
+  if (next.has(turnNumber)) next.delete(turnNumber);
+  else next.add(turnNumber);
+  expandedProgress.value = next;
+}
+
+function toggleSystemPrompt(turnNumber: number): void {
+  const next = new Set(expandedSystemPrompts.value);
+  if (next.has(turnNumber)) next.delete(turnNumber);
+  else next.add(turnNumber);
+  expandedSystemPrompts.value = next;
+}
+
+function startDetailResize(event: PointerEvent): void {
+  event.preventDefault();
+  stopDetailResizeListeners?.();
+  const contentBox = detailContentElement.value?.getBoundingClientRect();
+  const shellBox = detailShellElement.value?.getBoundingClientRect();
+  const startX = event.clientX;
+  const startWidth = contentBox?.width || detailContentWidth.value;
+  const railOpen = !detailRailCollapsed.value && detailTurns.value.length > 0;
+  const railAllowance = railOpen ? 328 : 48;
+  const viewportWidth = window.innerWidth || MAX_DETAIL_WIDTH + railAllowance;
+  const maxAllowed = Math.max(MIN_DETAIL_WIDTH, Math.min(MAX_DETAIL_WIDTH, viewportWidth - railAllowance));
+  const isCentered = shellBox ? shellBox.left > 24 : true;
+  const factor = isCentered ? 2 : 1;
+  resizingDetail.value = true;
+
+  const move = (next: PointerEvent) => {
+    const candidate = Math.round(startWidth + (next.clientX - startX) * factor);
+    detailContentWidth.value = Math.max(MIN_DETAIL_WIDTH, Math.min(maxAllowed, candidate));
+  };
+  const cleanup = () => {
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", up);
+    window.removeEventListener("pointercancel", up);
+    resizingDetail.value = false;
+    stopDetailResizeListeners = undefined;
+  };
+  const up = () => {
+    cleanup();
+    localStorage.setItem("detail_content_width", String(detailContentWidth.value));
+  };
+  stopDetailResizeListeners = cleanup;
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", up);
+  window.addEventListener("pointercancel", up);
+}
+
+function resetDetailWidth(): void {
+  detailContentWidth.value = DEFAULT_DETAIL_WIDTH;
+  localStorage.removeItem("detail_content_width");
+}
+
+function jumpToTurn(anchorId: string): void {
+  activeTurnId.value = anchorId;
+  const reducedMotion = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  try {
+    document.getElementById(anchorId)?.scrollIntoView?.({ behavior: reducedMotion ? "auto" : "smooth", block: "start" });
+  } catch {}
+}
+
+async function copyCodeBlock(button: HTMLButtonElement): Promise<void> {
+  const code = button.closest(".code-block")?.querySelector("pre code")?.textContent ?? "";
+  try {
+    await navigator.clipboard.writeText(code);
+    clipboardError.value = "";
+    const existing = codeCopyTimers.get(button);
+    if (existing) clearTimeout(existing);
+    button.classList.add("copied");
+    button.innerHTML = CHECK_CODE_ICON_SVG;
+    const timer = setTimeout(() => {
+      button.classList.remove("copied");
+      button.innerHTML = COPY_CODE_ICON_SVG;
+      codeCopyTimers.delete(button);
+    }, 1200);
+    codeCopyTimers.set(button, timer);
+  } catch {
+    clipboardError.value = "复制失败，请允许剪贴板访问后重试";
+  }
+}
+
+function onDetailContentClick(event: MouseEvent): void {
+  const target = event.target;
+  if (target instanceof Element) {
+    const copyBtn = target.closest<HTMLButtonElement>("[data-copy-code]");
+    if (copyBtn) {
+      event.preventDefault();
+      void copyCodeBlock(copyBtn);
+      return;
+    }
+  }
+  void previewLocalLink(event);
+}
 type FilePreview = { path: string; extension: string; content: string };
 const filePreview = ref<FilePreview>();
 const filePreviewLoading = ref(false);
@@ -737,21 +917,39 @@ async function fetchDetail(id: string): Promise<TranscriptView> {
 }
 
 async function openDetail(id: string, push = true): Promise<void> {
+  const request = ++detailRequest;
+  disconnectTurnObserver();
   detail.value = undefined;
   detailError.value = "";
   detailLoading.value = true;
+  detailFilter.value = "";
+  activeTurnId.value = "";
+  expandedProgress.value = new Set();
+  expandedSystemPrompts.value = new Set();
   hidePreview();
   closeMenu();
   if (push) history.pushState(null, "", `/?session=${encodeURIComponent(id)}`);
-  try { detail.value = await fetchDetail(id); }
-  catch { detailError.value = "加载失败"; }
-  finally { detailLoading.value = false; }
+  try {
+    const loaded = await fetchDetail(id);
+    if (request !== detailRequest) return;
+    detail.value = loaded;
+  } catch {
+    if (request === detailRequest) detailError.value = "加载失败";
+  } finally {
+    if (request === detailRequest) detailLoading.value = false;
+  }
 }
 
 function showSessions(push = true): void {
+  detailRequest++;
+  disconnectTurnObserver();
   detail.value = undefined;
   detailError.value = "";
   detailLoading.value = false;
+  detailFilter.value = "";
+  activeTurnId.value = "";
+  expandedProgress.value = new Set();
+  expandedSystemPrompts.value = new Set();
   if (push) history.pushState(null, "", "/");
 }
 
@@ -891,15 +1089,34 @@ function toggleTheme(): void {
 
 function keydown(event: KeyboardEvent): void {
   if (isImeEvent(event)) return;
-  const editingControl = ["INPUT", "TEXTAREA", "SELECT"].includes((event.target as HTMLElement).tagName);
+  const target = event.target as HTMLElement | null;
+  const editingControl = target !== null && (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable);
   if (event.key === "/" && !editingControl) {
     event.preventDefault();
-    document.querySelector<HTMLInputElement>("#q")?.focus();
+    if (detail.value && detailTurns.value.length) {
+      if (detailRailCollapsed.value) {
+        detailRailCollapsed.value = false;
+        localStorage.setItem("detail_rail_collapsed", "0");
+        void nextTick(() => {
+          document.querySelector<HTMLInputElement>("#detailSearch")?.focus();
+        });
+      } else {
+        document.querySelector<HTMLInputElement>("#detailSearch")?.focus();
+      }
+    } else if (!detail.value && !detailError.value && !detailLoading.value) {
+      document.querySelector<HTMLInputElement>("#q")?.focus();
+    }
+  } else if (event.key === "[" && !editingControl && detail.value && detailTurns.value.length) {
+    event.preventDefault();
+    toggleDetailRail();
   } else if (event.key === "Escape" && document.activeElement?.id === "q") {
     keyword.value = "";
     effectiveKeyword.value = "";
     resetDeepSearch();
     page.value = 1;
+    (document.activeElement as HTMLElement).blur();
+  } else if (event.key === "Escape" && document.activeElement?.id === "detailSearch") {
+    detailFilter.value = "";
     (document.activeElement as HTMLElement).blur();
   } else if (event.key === "Escape" && filePreviewOpen.value) closeFilePreview();
   else if (event.key === "Escape" && (detail.value || detailError.value)) showSessions();
@@ -930,6 +1147,10 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   ++settingsRevision;
+  disconnectTurnObserver();
+  stopDetailResizeListeners?.();
+  for (const timer of codeCopyTimers.values()) clearTimeout(timer);
+  codeCopyTimers.clear();
   window.removeEventListener("focus", refreshSettings);
   clearTimeout(searchTimer);
   clearTimeout(toastTimer);
@@ -944,7 +1165,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <header>
+  <header v-if="!detail && !detailError && !detailLoading">
     <div class="brand">
       <span class="mark" aria-hidden="true">◆</span>
       <div><h1>Agent Sessions</h1><p class="tagline">找到上下文，继续工作。</p></div>
@@ -1013,8 +1234,8 @@ onBeforeUnmount(() => {
     </div>
   </div>
 
-  <main>
-    <details v-if="diagnostics.length" class="source-diagnostics" :open="hasSourceErrors"><summary>{{ hasSourceErrors ? sourceCopy.scanProblem : sourceCopy.scanInfo }}</summary><p v-for="item in diagnostics" :key="`${item.source_id}/${item.root_id}`">[{{ item.source_id }}{{ item.root_id ? `/${item.root_id}` : '' }}] {{ item.message }}</p></details>
+  <main :class="{ 'in-detail': Boolean(detail || detailError || detailLoading) }">
+    <details v-if="diagnostics.length && !detail && !detailError && !detailLoading" class="source-diagnostics" :open="hasSourceErrors"><summary>{{ hasSourceErrors ? sourceCopy.scanProblem : sourceCopy.scanInfo }}</summary><p v-for="item in diagnostics" :key="`${item.source_id}/${item.root_id}`">[{{ item.source_id }}{{ item.root_id ? `/${item.root_id}` : '' }}] {{ item.message }}</p></details>
     <section v-if="!detail && !detailError && !detailLoading" id="list" aria-label="Session 列表">
       <table :class="{ compact }">
         <colgroup>
@@ -1085,27 +1306,112 @@ onBeforeUnmount(() => {
       </nav>
     </section>
 
-    <section v-else id="detail" aria-label="Transcript 详情">
+    <section v-else id="detail" aria-label="Transcript 详情" :class="{ resizing: resizingDetail }" :style="{ '--detail-width': `${detailContentWidth}px` }">
       <div v-if="detailLoading" class="empty">加载中...</div>
       <div v-else-if="detailError" class="empty">{{ detailError }} <button type="button" class="f act" @click="showSessions()">返回</button></div>
       <template v-else-if="detail">
-        <div class="detail-top">
-          <button type="button" class="f act" @click="showSessions()">返回</button>
-          <button type="button" class="f act" :disabled="resumeCopyBlocked(detail) || (dependsOnResumeCutoff(detail) && !!settingsBusy)" @click="copy(detail)">{{ copyLabel(detail) }}</button>
-          <button type="button" class="f act" @click="copySourcePath(detail)">{{ copiedPathId === detail.id ? "已复制源文件路径" : sourceCopy.copySourcePath }}</button>
-          <span v-if="resumeCopyBlocked(detail)" class="resume-blocked">{{ resumeBlockedReason(detail) }}</span>
-          <div class="detail-title">{{ detail.name || detail.first_msg || detail.id }}</div>
-          <div class="detail-meta mono">{{ toolLabel(detail) }} · {{ detail.model || "无模型" }} · {{ shortPath(detail.cwd) }} · {{ formatSize(detail.size_kb) }}<template v-if="detail.source_kind === 'archive'"> · {{ detail.source_label }} · {{ detail.session_id }}</template></div>
-          <p v-if="detail.primary_action?.kind === 'fork'">{{ sourceCopy.forkHelp }}</p>
-          <p v-else-if="detail.primary_action?.kind === 'path' && detail.source_kind === 'archive'">{{ sourceCopy.pathHelp }}</p>
-          <p v-else-if="detail.primary_action?.kind === 'path'">{{ sourceCopy.appPathHelp }}</p>
-          <div v-if="copies(detail).length > 1">{{ sourceCopy.otherCopies }}：<button v-for="copy in copies(detail).filter((row) => row.id !== detail!.id)" :key="copy.id" type="button" class="f act" @click="openDetail(copy.id)">{{ copy.source_label ?? sourceCopy.live }} · {{ copy.root_id ?? copy.tool }}</button></div>
-        </div>
-        <div class="msglist" @click="previewLocalLink($event)">
-          <div v-if="!detail.messages.length" class="empty">没有可展示的 user / assistant 文本消息</div>
-          <article v-for="(message, index) in detail.messages" :key="index" class="bubble" :class="message.role">
-            <div class="role">{{ message.role }}</div><div class="body markdown" v-html="markdown.render(message.text)" />
-          </article>
+        <header class="detail-topbar">
+          <div class="detail-topbar-inner">
+            <div class="detail-top-left">
+              <button type="button" class="detail-icon-btn" title="返回列表" aria-label="返回列表" @click="showSessions()">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.5 5.5 8 10 12.5" /></svg>
+              </button>
+              <button v-if="detailTurns.length" type="button" class="detail-icon-btn detail-rail-toggle" :class="{ active: !detailRailCollapsed }" :aria-pressed="!detailRailCollapsed" :title="detailRailCollapsed ? '展开目录 ([)' : '收起目录 ([)'" aria-label="切换目录" @click="toggleDetailRail">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2" /><path d="M6 2.5v11" /></svg>
+              </button>
+              <span class="detail-top-divider" aria-hidden="true" />
+              <span class="tool-pill" :class="[detail.tool, detail.client ? `${detail.tool}-${detail.client}` : '']">{{ toolLabel(detail) }}</span>
+              <span class="detail-top-title" :title="detail.name || detail.first_msg || detail.id">{{ detail.name || detail.first_msg || detail.id }}</span>
+            </div>
+            <div class="detail-top-right">
+              <button type="button" class="detail-action accent" :disabled="resumeCopyBlocked(detail) || (dependsOnResumeCutoff(detail) && !!settingsBusy)" @click="copy(detail)">{{ copyLabel(detail) }}</button>
+              <button type="button" class="detail-action" @click="copySourcePath(detail)">{{ copiedPathId === detail.id ? "已复制源文件路径" : sourceCopy.copySourcePath }}</button>
+              <button type="button" class="detail-icon-btn" :title="theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'" :aria-label="theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'" @click="toggleTheme">{{ theme === "dark" ? "☀︎" : "☾" }}</button>
+            </div>
+          </div>
+        </header>
+
+        <div ref="detailShellElement" class="detail-shell" :class="{ 'rail-collapsed': detailRailCollapsed || !detailTurns.length }">
+          <aside v-if="detailTurns.length" class="detail-rail" aria-label="轮次目录">
+            <div class="detail-filter-wrap">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="7" cy="7" r="4.5" /><path d="m10.5 10.5 3 3" /></svg>
+              <input id="detailSearch" v-model="detailFilter" type="search" class="detail-filter-input" placeholder="搜索…" aria-label="搜索对话轮次" @compositionstart="onCompositionStart" @compositionend="onCompositionEnd" />
+            </div>
+            <nav class="detail-outline-list" aria-label="对话大纲">
+              <button v-for="turn in filteredDetailTurns" :key="turn.number" type="button" class="detail-nav-item" :class="{ active: activeTurnId === turn.anchorId, 'is-system': turn.isSystemPrompt }" @click="jumpToTurn(turn.anchorId)">
+                <span class="detail-nav-num">{{ String(turn.number).padStart(2, "0") }}</span>
+                <span class="detail-nav-text">{{ turn.outlineText || "(空消息)" }}</span>
+              </button>
+              <div v-if="!filteredDetailTurns.length" class="detail-nav-empty">无匹配</div>
+            </nav>
+          </aside>
+
+          <div ref="detailContentElement" class="detail-content">
+            <div class="detail-resize-handle" :class="{ on: resizingDetail }" role="separator" aria-orientation="vertical" aria-label="拖动调整会话宽度（双击恢复默认）" title="拖动调整会话宽度（双击恢复默认）" @pointerdown="startDetailResize" @dblclick="resetDetailWidth">
+              <span v-if="resizingDetail" class="detail-resize-badge mono">{{ detailContentWidth }}px</span>
+            </div>
+            <div class="detail-meta mono">
+              <span>{{ toolLabel(detail) }}</span>
+              <span class="detail-meta-dot" aria-hidden="true">·</span>
+              <span>{{ detail.model || "无模型" }}</span>
+              <span class="detail-meta-dot" aria-hidden="true">·</span>
+              <span class="detail-meta-path" :title="shortPath(detail.cwd)">{{ shortPath(detail.cwd) }}</span>
+              <span class="detail-meta-dot" aria-hidden="true">·</span>
+              <span>{{ formatSize(detail.size_kb) }}</span>
+              <span class="detail-meta-dot" aria-hidden="true">·</span>
+              <span>{{ detail.messages.length }} 条</span>
+              <template v-if="detail.source_kind === 'archive'">
+                <span class="detail-meta-dot" aria-hidden="true">·</span>
+                <span>{{ detail.source_label }}</span>
+                <span class="detail-meta-dot" aria-hidden="true">·</span>
+                <span>{{ detail.session_id }}</span>
+              </template>
+            </div>
+
+            <div v-if="resumeCopyBlocked(detail) || detail.primary_action?.kind === 'fork' || detail.primary_action?.kind === 'path' || copies(detail).length > 1" class="detail-notices">
+              <p v-if="resumeCopyBlocked(detail)" class="resume-blocked">{{ resumeBlockedReason(detail) }}</p>
+              <p v-if="detail.primary_action?.kind === 'fork'" class="detail-hint">{{ sourceCopy.forkHelp }}</p>
+              <p v-else-if="detail.primary_action?.kind === 'path' && detail.source_kind === 'archive'" class="detail-hint">{{ sourceCopy.pathHelp }}</p>
+              <p v-else-if="detail.primary_action?.kind === 'path'" class="detail-hint">{{ sourceCopy.appPathHelp }}</p>
+              <div v-if="copies(detail).length > 1" class="detail-copies">
+                <span>{{ sourceCopy.otherCopies }}：</span>
+                <button v-for="copyItem in copies(detail).filter((row) => row.id !== detail!.id)" :key="copyItem.id" type="button" class="f act" @click="openDetail(copyItem.id)">{{ copyItem.source_label ?? sourceCopy.live }} · {{ copyItem.root_id ?? copyItem.tool }}</button>
+              </div>
+            </div>
+
+            <div class="detail-turns" @click="onDetailContentClick($event)">
+              <div v-if="!detail.messages.length" class="empty">没有可展示的 user / assistant 文本消息</div>
+              <div v-else-if="!filteredDetailTurns.length" class="empty">无匹配内容</div>
+              <article v-for="turn in filteredDetailTurns" :key="turn.number" :id="turn.anchorId" class="turn-card">
+                <div v-if="turn.user" class="turn-prompt bubble user" :class="{ 'is-system': Boolean(turn.user.systemPrompt), 'is-collapsed': Boolean(turn.user.systemPrompt) && !expandedSystemPrompts.has(turn.number) }">
+                  <span class="turn-num">{{ String(turn.number).padStart(2, "0") }}</span>
+                  <div v-if="turn.user.systemPrompt" class="turn-system-wrap">
+                    <button type="button" class="turn-system-btn" :aria-expanded="expandedSystemPrompts.has(turn.number)" @click="toggleSystemPrompt(turn.number)">
+                      <span class="turn-system-caret" aria-hidden="true">{{ expandedSystemPrompts.has(turn.number) ? "▾" : "▸" }}</span>
+                      <span class="turn-system-label">{{ turn.user.systemPrompt.label }}</span>
+                    </button>
+                    <div v-if="expandedSystemPrompts.has(turn.number)" class="body markdown prose turn-system-body" v-html="turn.user.html" />
+                  </div>
+                  <div v-else class="body markdown prose" v-html="turn.user.html" />
+                </div>
+                <div v-if="turn.progress.length || turn.replies.length" class="turn-body">
+                  <div v-if="turn.progress.length" class="turn-progress">
+                    <button type="button" class="turn-progress-btn" :aria-expanded="expandedProgress.has(turn.number)" @click="toggleTurnProgress(turn.number)">
+                      {{ expandedProgress.has(turn.number) ? "▾" : "▸" }} {{ turn.progress.length }} 条过程记录
+                    </button>
+                    <div v-if="expandedProgress.has(turn.number)" class="turn-progress-list">
+                      <div v-for="item in turn.progress" :key="item.index" class="bubble assistant">
+                        <div class="markdown prose" v-html="item.html" />
+                      </div>
+                    </div>
+                  </div>
+                  <div v-for="reply in turn.replies" :key="reply.index" class="turn-reply bubble assistant">
+                    <div class="body markdown prose" v-html="reply.html" />
+                  </div>
+                </div>
+              </article>
+            </div>
+          </div>
         </div>
       </template>
     </section>
@@ -1147,15 +1453,22 @@ onBeforeUnmount(() => {
 
 <style>
 /* Python dashboard visual contract, ported without redesign. */
-:root{--void:#0c0d12;--carbon:#12141b;--material:rgba(18,20,27,.82);--obsidian:#1b1e27;--graphite:#292d39;--smoke:#3d4251;
+:root{--void:#0c0d12;--carbon:#12141b;--surface-subtle:#161922;--material:rgba(18,20,27,.86);--obsidian:#1b1e27;--graphite:#292d39;--smoke:#3d4251;
   --ash:#73798a;--fog:#9da4b6;--mist:#d2d6e0;--bone:#f2f3f7;--paper:#ffffff;--lime:#8b9cff;
+  --lime-soft:rgba(139,156,255,.11);--lime-border:rgba(139,156,255,.26);
   --hover:rgba(139,156,255,.055);--chip:rgba(255,255,255,.055);
   --input-bg:rgba(255,255,255,.035);--input-line:rgba(255,255,255,.09);
+  --code-bg:#171a24;--inline-code-bg:rgba(255,255,255,.075);--inline-code-border:rgba(255,255,255,.09);
+  --table-stripe:rgba(255,255,255,.02);--table-head:rgba(255,255,255,.035);
+  --font-mono:"Berkeley Mono",ui-monospace,"SF Mono","JetBrains Mono","Cascadia Code",Menlo,Consolas,monospace;
   --star-wash:rgba(139,156,255,.07);--ease-out:cubic-bezier(.23,1,.32,1);color-scheme:dark}
-:root[data-theme=light]{--void:#f5f6f8;--carbon:#ffffff;--material:rgba(255,255,255,.82);--obsidian:#eceef3;--graphite:#dde0e7;
+:root[data-theme=light]{--void:#f5f6f8;--carbon:#ffffff;--surface-subtle:#f8f9fb;--material:rgba(255,255,255,.88);--obsidian:#eceef3;--graphite:#dde0e7;
   --smoke:#bcc1cd;--ash:#73798a;--fog:#555c6d;--mist:#303442;--bone:#191b22;--paper:#101218;
-  --lime:#596de8;--hover:rgba(69,85,190,.045);--chip:rgba(30,35,50,.055);
+  --lime:#596de8;--lime-soft:rgba(89,109,232,.075);--lime-border:rgba(89,109,232,.22);
+  --hover:rgba(69,85,190,.045);--chip:rgba(30,35,50,.055);
   --input-bg:#fafbfc;--input-line:rgba(25,30,45,.12);
+  --code-bg:#f6f7fa;--inline-code-bg:rgba(30,38,60,.06);--inline-code-border:rgba(30,38,60,.08);
+  --table-stripe:rgba(24,30,48,.018);--table-head:#f7f8fb;
   --star-wash:rgba(89,109,232,.075);color-scheme:light}
 *{box-sizing:border-box}
 html{background:var(--void);transition:background-color 180ms ease}
@@ -1208,6 +1521,7 @@ input[type=search]:focus{border-color:color-mix(in srgb,var(--lime) 65%,var(--gr
 .filter-count{display:inline-grid;place-items:center;min-width:17px;height:17px;margin-left:5px;padding:0 5px;
   border-radius:999px;background:var(--lime);color:var(--void);font-size:10px;font-weight:700}
 main{max-width:1760px;margin:0 auto;padding:0 32px 56px}
+main.in-detail{max-width:none;padding:0 0 96px;min-height:100vh;background:var(--void)}
 .source-diagnostics{margin:12px 0;color:var(--ash);font-size:12px;overflow-wrap:anywhere}
 .source-diagnostics summary{cursor:pointer}
 .source-label{max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:var(--ash)}
@@ -1241,7 +1555,7 @@ col.c-stat{width:72px}col.c-path{width:190px}col.c-ops{width:176px}
 .chip:focus-visible{outline:2px solid var(--lime);outline-offset:2px}
 .bar2{display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:11px 12px 12px;
   color:var(--ash);font-size:11px;border-top:1px solid color-mix(in srgb,var(--graphite) 70%,transparent)}
-.resume-blocked{color:var(--fog);font-size:11px}.detail-top .f:disabled{opacity:.4;cursor:default}
+.resume-blocked{color:var(--fog);font-size:11px}
 #resumeCutoffHelp{color:var(--fog);font-size:11px}
 .bar2 label{margin-left:10px;text-transform:uppercase;letter-spacing:.04em}
 .bar2 input{padding:6px 8px;font:inherit;font-size:12px;color:var(--mist);
@@ -1311,17 +1625,168 @@ tr.starred .starbtn{color:var(--lime)}
 tr.archived td{opacity:.6}
 tr.row.pinned td:first-child{box-shadow:inset 2px 0 0 color-mix(in srgb,var(--lime) 70%,transparent)}
 tr.pinned .pinbtn{color:var(--lime)}
-.detail-top{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:18px;
-  border:1px solid var(--obsidian);border-radius:14px;background:var(--carbon)}
-.detail-title{font-size:16px;font-weight:620;color:var(--paper);min-width:0;flex:1}
-.detail-meta{color:var(--ash);font-size:12px;width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.msglist{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;padding:20px 0 48px;max-width:1040px;margin:0 auto}
-.bubble{max-width:88%;border:1px solid var(--obsidian);border-radius:14px 14px 14px 4px;
-  padding:13px 15px;background:var(--carbon);box-shadow:0 5px 18px rgba(0,0,0,.06)}
-.bubble.user{margin-left:auto;border-radius:14px 14px 4px 14px;
-  background:color-mix(in srgb,var(--lime) 10%,var(--carbon));border-color:color-mix(in srgb,var(--lime) 20%,var(--obsidian))}
-.role{font-size:10px;font-weight:650;text-transform:uppercase;letter-spacing:.07em;color:var(--ash);margin-bottom:7px}
-.body{word-break:break-word;color:var(--mist);line-height:1.65}
+#detail{min-height:100vh;background:var(--void)}
+#detail.resizing{user-select:none;cursor:ew-resize}
+#detail .detail-topbar{display:block;max-width:none;margin:0;padding:0;position:sticky;top:0;z-index:10;
+  background:var(--material);backdrop-filter:blur(20px) saturate(160%);border-bottom:1px solid var(--obsidian)}
+#detail .detail-topbar-inner{max-width:min(calc(100vw - 16px),calc(var(--detail-width,880px) + 328px));margin:0 auto;height:50px;padding:0 24px;
+  display:flex;align-items:center;justify-content:space-between;gap:16px}
+#detail .detail-top-left{display:flex;align-items:center;gap:10px;min-width:0}
+#detail .detail-top-left .tool-pill{flex:none}
+#detail .detail-icon-btn{display:inline-grid;place-items:center;width:30px;height:30px;padding:0;border:0;border-radius:8px;
+  background:transparent;color:var(--fog);cursor:pointer;flex:none;
+  transition:background-color 120ms ease,color 120ms ease}
+#detail .detail-icon-btn:hover{background:var(--chip);color:var(--paper)}
+#detail .detail-icon-btn:focus-visible{outline:2px solid var(--lime);outline-offset:2px}
+#detail .detail-icon-btn svg{width:16px;height:16px}
+#detail .detail-rail-toggle.active{color:var(--paper);background:var(--chip)}
+#detail .detail-top-divider{width:1px;height:14px;background:var(--obsidian);margin:0 2px;flex:none}
+#detail .detail-top-title{font-size:14px;font-weight:600;letter-spacing:-.015em;color:var(--paper);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+#detail .detail-top-right{display:flex;align-items:center;gap:4px;flex:none}
+#detail .detail-action{height:28px;padding:0 10px;border:0;border-radius:7px;background:transparent;
+  color:var(--fog);font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap;
+  transition:background-color 120ms ease,color 120ms ease}
+#detail .detail-action:hover:not(:disabled){background:var(--chip);color:var(--paper)}
+#detail .detail-action:focus-visible{outline:2px solid var(--lime);outline-offset:2px}
+#detail .detail-action.accent{color:var(--lime)}
+#detail .detail-action.accent:hover:not(:disabled){background:var(--lime-soft)}
+#detail .detail-action:disabled{opacity:.4;cursor:default}
+
+#detail .detail-shell{max-width:min(calc(100vw - 16px),calc(var(--detail-width,880px) + 328px));margin:0 auto;padding:24px 24px 0;
+  display:grid;grid-template-columns:244px minmax(0,1fr);gap:36px;align-items:start}
+#detail .detail-shell.rail-collapsed{max-width:min(calc(100vw - 16px),calc(var(--detail-width,880px) + 48px));grid-template-columns:minmax(0,1fr)}
+#detail .detail-shell.rail-collapsed .detail-rail{display:none}
+#detail .detail-shell.rail-collapsed .detail-content{margin:0 auto;width:100%}
+
+#detail .detail-rail{position:sticky;top:72px;max-height:calc(100vh - 104px);
+  display:flex;flex-direction:column;gap:10px}
+#detail .detail-filter-wrap{position:relative}
+#detail .detail-filter-wrap svg{position:absolute;left:10px;top:50%;transform:translateY(-50%);
+  width:13px;height:13px;color:var(--ash);pointer-events:none}
+#detail .detail-filter-input{width:100%;height:32px;padding:0 10px 0 30px;border:1px solid transparent;border-radius:8px;
+  background:color-mix(in srgb,var(--carbon) 76%,transparent);color:var(--mist);font-size:12.5px;outline:none;box-shadow:none;
+  transition:border-color 140ms ease,background-color 140ms ease}
+#detail .detail-filter-input::placeholder{color:var(--ash)}
+#detail .detail-filter-input:hover{background:var(--carbon)}
+#detail .detail-filter-input:focus{background:var(--carbon);border-color:var(--lime-border);box-shadow:none}
+#detail .detail-outline-list{flex:1;min-height:0;overflow-y:auto;padding:2px 4px 2px 0;
+  display:grid;gap:2px;align-content:start}
+#detail .detail-nav-item{position:relative;display:grid;grid-template-columns:28px minmax(0,1fr);gap:6px;align-items:baseline;
+  width:100%;padding:8px 10px;border:0;border-radius:8px;background:transparent;color:var(--fog);
+  text-align:left;cursor:pointer;transition:background-color 120ms ease,color 120ms ease}
+#detail .detail-nav-item.is-system{color:var(--ash)}
+#detail .detail-nav-item:hover{background:color-mix(in srgb,var(--carbon) 82%,transparent);color:var(--paper)}
+#detail .detail-nav-item:focus-visible{outline:2px solid var(--lime);outline-offset:-2px}
+#detail .detail-nav-item.active{background:var(--carbon);color:var(--paper);box-shadow:0 1px 4px rgba(18,22,34,.05)}
+#detail .detail-nav-item.active::before{content:"";position:absolute;left:0;top:8px;bottom:8px;width:2.5px;
+  border-radius:2px;background:var(--lime)}
+#detail .detail-nav-item.active .detail-nav-num{color:var(--lime);font-weight:650}
+#detail .detail-nav-num{font:500 10.5px/1.45 var(--font-mono);color:var(--ash)}
+#detail .detail-nav-text{font-size:12.5px;line-height:1.48;display:-webkit-box;-webkit-line-clamp:2;
+  -webkit-box-orient:vertical;overflow:hidden}
+#detail .detail-nav-empty{padding:14px;text-align:center;color:var(--ash);font-size:12px}
+
+#detail .detail-content{position:relative;min-width:0;max-width:var(--detail-width,880px);width:100%;display:grid;gap:20px}
+#detail .detail-resize-handle{position:absolute;top:0;right:-14px;bottom:0;width:16px;cursor:ew-resize;z-index:3}
+#detail .detail-resize-handle::after{content:"";position:absolute;top:24px;bottom:24px;left:7px;width:2px;border-radius:2px;
+  background:var(--lime);opacity:0;transition:opacity 140ms ease}
+#detail .detail-resize-handle:hover::after,#detail .detail-resize-handle.on::after{opacity:.55}
+#detail .detail-resize-badge{position:fixed;top:62px;right:24px;z-index:20;padding:4px 9px;border-radius:7px;
+  background:var(--bone);color:var(--void);font-size:11px;font-weight:600;pointer-events:none;
+  box-shadow:0 6px 20px rgba(0,0,0,.18)}
+#detail .detail-meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:0 4px 2px;
+  font-size:11.5px;color:var(--ash)}
+#detail .detail-meta-dot{opacity:.45;user-select:none}
+#detail .detail-meta-path{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:360px}
+#detail .detail-notices{display:grid;gap:8px;padding:0 4px}
+#detail .detail-notices p{margin:0;font-size:12px;line-height:1.55}
+#detail .detail-hint{color:var(--fog)}
+#detail .detail-copies{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;color:var(--ash)}
+
+#detail .detail-turns{display:grid;gap:24px}
+#detail .turn-card{border:1px solid var(--obsidian);border-radius:14px;background:var(--carbon);
+  overflow:hidden;scroll-margin-top:72px}
+#detail .turn-prompt{padding:16px 28px;background:var(--surface-subtle);border-bottom:1px solid var(--obsidian);
+  display:grid;grid-template-columns:28px minmax(0,1fr);gap:10px;align-items:baseline}
+#detail .turn-prompt.is-collapsed{padding:11px 28px}
+#detail .turn-prompt:last-child{border-bottom:0}
+#detail .turn-num{font:600 11px/1 var(--font-mono);color:var(--ash);user-select:none}
+#detail .turn-prompt .prose{--prose-size:14.5px;--prose-lh:1.68;color:var(--paper);font-weight:460}
+#detail .turn-system-wrap{min-width:0}
+#detail .turn-system-btn{display:inline-flex;align-items:baseline;gap:7px;max-width:100%;padding:1px 0;border:0;
+  background:transparent;color:var(--ash);font-size:12.5px;line-height:1.5;text-align:left;cursor:pointer;
+  transition:color 120ms ease}
+#detail .turn-system-btn:hover{color:var(--fog)}
+#detail .turn-system-btn:focus-visible{outline:2px solid var(--lime);outline-offset:2px;border-radius:4px}
+#detail .turn-system-caret{flex:none;font-size:11px}
+#detail .turn-system-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#detail .turn-system-body{margin-top:12px;padding-top:12px;border-top:1px solid var(--obsidian);
+  --prose-size:13.5px;--prose-lh:1.68;color:var(--fog);font-weight:400}
+#detail .turn-body{padding:24px 28px 28px}
+#detail .turn-progress{margin-bottom:16px}
+#detail .turn-progress-btn{display:inline-flex;align-items:center;gap:6px;border:0;background:transparent;
+  color:var(--ash);font-size:12px;cursor:pointer;padding:2px 0;transition:color 120ms ease}
+#detail .turn-progress-btn:hover{color:var(--fog)}
+#detail .turn-progress-btn:focus-visible{outline:2px solid var(--lime);outline-offset:2px;border-radius:4px}
+#detail .turn-progress-list{margin-top:8px;padding:2px 0 2px 12px;border-left:2px solid var(--obsidian);
+  display:grid;gap:8px}
+#detail .turn-progress-list .prose{--prose-size:12.5px;--prose-lh:1.62;color:var(--ash)}
+#detail .turn-reply + .turn-reply{margin-top:20px;padding-top:20px;border-top:1px dashed var(--obsidian)}
+#detail .prose{color:var(--mist);font-size:var(--prose-size,15px);line-height:var(--prose-lh,1.78);
+  word-break:break-word;overflow-wrap:anywhere}
+#detail .prose > :first-child{margin-top:0}
+#detail .prose > :last-child{margin-bottom:0}
+#detail .prose p{margin:0 0 .9em}
+#detail .prose strong{color:var(--paper);font-weight:620}
+#detail .prose h1,#detail .prose h2,#detail .prose h3,#detail .prose h4{color:var(--paper);
+  letter-spacing:-.02em;line-height:1.35;font-weight:650}
+#detail .prose h1{font-size:1.34em;margin:1.5em 0 .65em}
+#detail .prose h2{font-size:1.22em;margin:1.65em 0 .7em;padding-bottom:.35em;border-bottom:1px solid var(--obsidian)}
+#detail .prose h3{font-size:1.07em;margin:1.35em 0 .5em}
+#detail .prose h4{font-size:.98em;margin:1.1em 0 .4em;color:var(--fog)}
+#detail .prose ul,#detail .prose ol{margin:.65em 0 1em;padding-left:1.55em}
+#detail .prose li{margin:.42em 0;padding-left:.2em}
+#detail .prose li::marker{color:var(--ash);font-weight:500}
+#detail .prose li > p{margin:.35em 0}
+#detail .prose blockquote{margin:.9em 0;padding:.55em 0 .55em 1em;border-left:3px solid var(--lime-border);
+  color:var(--fog);background:var(--surface-subtle);border-radius:0 8px 8px 0}
+#detail .prose a{color:var(--lime);text-decoration:underline;
+  text-decoration-color:color-mix(in srgb,var(--lime) 38%,transparent);text-underline-offset:3px}
+#detail .prose a:hover{text-decoration-color:var(--lime)}
+#detail .prose hr{border:0;border-top:1px solid var(--obsidian);margin:1.5em 0}
+#detail .prose :not(pre) > code{font-family:var(--font-mono);font-size:.85em;line-height:1.35;
+  padding:.14em .42em;border-radius:5px;background:var(--inline-code-bg);
+  border:1px solid var(--inline-code-border);color:var(--bone);word-break:break-word;vertical-align:.02em}
+#detail .prose .code-block{position:relative;margin:1.05em 0 1.2em;border:1px solid var(--obsidian);
+  border-radius:10px;background:var(--code-bg);overflow:hidden}
+#detail .prose .code-copy{position:absolute;top:8px;right:8px;z-index:1;display:inline-grid;place-items:center;
+  width:28px;height:28px;padding:0;border:1px solid var(--obsidian);border-radius:7px;
+  background:var(--carbon);color:var(--ash);cursor:pointer;opacity:0;
+  transition:opacity 140ms ease,color 120ms ease,border-color 120ms ease}
+#detail .prose .code-block:hover .code-copy,
+#detail .prose .code-copy:focus-visible,
+#detail .prose .code-copy.copied{opacity:1}
+#detail .prose .code-copy:hover{color:var(--paper);border-color:var(--graphite)}
+#detail .prose .code-copy:focus-visible{outline:2px solid var(--lime);outline-offset:1px}
+#detail .prose .code-copy.copied{color:#3fb97c;border-color:color-mix(in srgb,#3fb97c 40%,var(--obsidian))}
+#detail .prose pre{margin:0;padding:15px 18px;overflow-x:auto;border-radius:0;background:transparent;
+  font-family:var(--font-mono);font-size:12.5px;line-height:1.48;color:var(--bone);white-space:pre}
+#detail .prose pre code{font-family:inherit;font-size:inherit;background:none;border:0;padding:0}
+#detail .prose .md-table-wrap{margin:1em 0 1.15em;overflow-x:auto;border:1px solid var(--obsidian);
+  border-radius:10px;background:var(--carbon)}
+#detail .prose table{width:100%;min-width:0;border-collapse:collapse;font-size:.91em;line-height:1.58;table-layout:auto}
+#detail .prose thead th{position:static;z-index:auto;height:auto;text-align:left;padding:9px 13px;
+  font-size:11.5px;font-weight:620;line-height:1.4;text-transform:none;letter-spacing:.02em;
+  color:var(--fog);background:var(--table-head);border-bottom:1px solid var(--graphite);
+  white-space:nowrap;cursor:default;user-select:text}
+#detail .prose thead th:hover{color:var(--fog)}
+#detail .prose tbody td{height:auto;padding:9px 13px;vertical-align:top;border-bottom:1px solid var(--obsidian);
+  color:var(--mist);overflow:visible;text-overflow:clip;white-space:normal;word-break:break-word}
+#detail .prose tbody tr:last-child td{border-bottom:0}
+#detail .prose tbody tr:nth-child(even) td{background:var(--table-stripe)}
+#detail .prose tbody td:first-child{white-space:nowrap}
+#detail .prose tbody td code{font-size:.85em;line-height:1.5}
 .sz{font:11px ui-monospace,"Cascadia Code",Consolas,monospace;opacity:.6}
 .status{display:inline-grid;max-width:100%;padding:0;border:0;background:none;font:inherit;vertical-align:middle;cursor:pointer}
 .status span{display:inline-flex;align-items:center;gap:6px;min-width:0;height:22px;
@@ -1393,9 +1858,22 @@ tr.pinned .pinbtn{color:var(--lime)}
   .menu-option:hover{background:var(--chip);color:var(--paper)}
   .chip:hover{border-color:var(--smoke);color:var(--paper)}
 }
+@media (hover:none){
+  #detail .prose .code-copy{opacity:.85}
+}
+@media (max-width:960px){
+  #detail .detail-shell{grid-template-columns:minmax(0,1fr);gap:16px;padding:18px 18px 0}
+  #detail .detail-rail{position:static;max-height:220px}
+  #detail .detail-content{margin:0 auto}
+  #detail .detail-resize-handle{display:none}
+}
 @media (max-width:760px){
   header{padding:24px 16px 18px}.meta{width:100%}.chrome{top:8px;margin:0 12px 14px}
   main{padding:0 12px 36px}.searchbox{min-width:100%}.tabs{order:3;width:100%;overflow-x:auto}
+  #detail .detail-topbar-inner{padding:0 14px;gap:10px}
+  #detail .detail-shell{padding:14px 12px 0}
+  #detail .turn-prompt{padding:14px 18px}
+  #detail .turn-body{padding:18px 18px 22px}
 }
 @media (prefers-reduced-motion:reduce){
   html,body{transition:background-color 120ms ease,color 120ms ease}
@@ -1404,9 +1882,11 @@ tr.pinned .pinbtn{color:var(--lime)}
   .select-button svg{transition:none}
   .menu,#tip{transform:none;transition:opacity 120ms ease}
   #toast,#toast.show{transform:translateX(-50%);transition:opacity 120ms ease}
+  #detail .detail-icon-btn,#detail .detail-action,#detail .detail-nav-item,
+  #detail .detail-filter-input,#detail .prose .code-copy{transition:none}
 }
-@media (prefers-reduced-transparency:reduce){.chrome,.menu,#tip{background:var(--carbon);backdrop-filter:none}}
-@media (prefers-contrast:more){.chrome,.menu,#tip,#list,.detail-top,.bubble{border-color:var(--fog)}}
+@media (prefers-reduced-transparency:reduce){.chrome,.menu,#tip,#detail .detail-topbar{background:var(--carbon);backdrop-filter:none}}
+@media (prefers-contrast:more){.chrome,.menu,#tip,#list,#detail .detail-topbar,#detail .turn-card,#detail .prose .code-block,#detail .prose .md-table-wrap{border-color:var(--fog)}}
 </style>
 
 <style>
