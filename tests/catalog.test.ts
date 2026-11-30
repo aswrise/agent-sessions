@@ -5,6 +5,7 @@ import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, test } from "bun:test";
 import { CatalogError, SessionCatalog } from "../src/catalog.ts";
+import { withResumeCommand } from "../src/resume.ts";
 import { fixtureHome } from "./fixture-home.ts";
 
 const oracle = JSON.parse(readFileSync(new URL("./oracle/catalog.json", import.meta.url), "utf8"));
@@ -782,5 +783,71 @@ describe("SessionCatalog search robustness", () => {
     const rpcCatalog = new SessionCatalog({ home, agyLsAddress: `127.0.0.1:${mockLs.port}`, agyCsrfToken: "test-csrf" });
     await rpcCatalog.rename("agy-rename-1", "RPC Renamed");
     expect(rpcCalls).toEqual([{ conversationId: "agy-rename-1", annotations: { title: "RPC Renamed" } }]);
+  });
+
+  test("scans both Antigravity CLI and App directories with distinct client labels, actions, subagents, find, and rename", async () => {
+    const { home, catalog } = setup();
+    const cliRoot = join(home, ".gemini/antigravity-cli");
+    const appRoot = join(home, ".gemini/antigravity");
+    const writeLog = (root: string, id: string, records: unknown[]) => {
+      const dir = join(root, "brain", id, ".system_generated", "logs");
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, "transcript_full.jsonl");
+      writeFileSync(file, records.map((r) => JSON.stringify(r)).join("\n") + "\n");
+      return file;
+    };
+
+    const cliPath = writeLog(cliRoot, "agy-cli-1", [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-26T08:00:00Z", content: "<USER_REQUEST>\ncli dual-scan needle\n</USER_REQUEST>" },
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-26T08:00:01Z", model: "gemini-4-neon-high", content: "cli reply" },
+    ]);
+    const appPath = writeLog(appRoot, "agy-app-1", [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-26T09:00:00Z", content: "<USER_REQUEST>\napp dual-scan needle\n</USER_REQUEST>" },
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-26T09:00:01Z", model: "gemini-4-neon-high", content: "app reply" },
+    ]);
+    writeLog(appRoot, "agy-app-child", [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-26T09:01:00Z", content: "app subagent task" },
+      { step_index: 1, source: "MODEL", type: "GENERIC", status: "DONE", created_at: "2026-11-26T09:01:02Z", content: "agy-app-sub-needle" },
+    ]);
+
+    const appDb = new Database(join(appRoot, "conversation_summaries.db"), { create: true });
+    appDb.run("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, parent_conversation_id TEXT, agent_name TEXT)");
+    const ws = join(home, "work/app-repo");
+    mkdirSync(ws, { recursive: true });
+    appDb.query("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)").run("agy-app-1", "App Initial Title", JSON.stringify([pathToFileURL(ws).href]), "", "");
+    appDb.query("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)").run("agy-app-child", "App Child", JSON.stringify([pathToFileURL(ws).href]), "agy-app-1", "App Helper");
+    appDb.close();
+
+    const rows = (await catalog.list({ fresh: true })).filter((row) => row.tool === "agy");
+    expect(rows.map((row) => row.id).sort()).toEqual(["agy-app-1", "agy-cli-1"]);
+
+    const cliRow = rows.find((row) => row.id === "agy-cli-1")!;
+    expect(cliRow).toMatchObject({ tool: "agy", client: "cli", source_path: cliPath });
+    expect(cliRow.primary_action).toBeUndefined();
+    expect(withResumeCommand(cliRow).resume_command).toContain("agy -r agy-cli-1");
+
+    const appRow = rows.find((row) => row.id === "agy-app-1")!;
+    expect(appRow).toMatchObject({
+      tool: "agy",
+      client: "app",
+      cwd: ws,
+      name: "App Initial Title",
+      source_path: appPath,
+      primary_action: { kind: "path", value: appPath },
+    });
+    expect(withResumeCommand(appRow).resume_command).toBeUndefined();
+
+    // find() finds both CLI and App sessions and attributes App subagents
+    const both = await catalog.find({ terms: ["dual-scan", "needle"] });
+    expect(both.results.map((r) => r.id).sort()).toEqual(["agy-app-1", "agy-cli-1"]);
+    const sub = await catalog.find({ terms: ["agy-app-sub-needle"] });
+    expect(sub.results.map(({ id, client, match }) => ({ id, client, threads: match.threads }))).toEqual([
+      { id: "agy-app-1", client: "app", threads: [{ thread: "agy-app-child", label: "App Helper", hits: 1 }] },
+    ]);
+
+    // rename() updates App session on disk
+    await catalog.rename("agy-app-1", "App Renamed");
+    expect((await catalog.list({ fresh: true })).find((row) => row.id === "agy-app-1")?.name).toBe("App Renamed");
+    expect(readFileSync(join(appRoot, "annotations/agy-app-1.pbtxt"), "utf8")).toContain('title:"App Renamed"');
   });
 });

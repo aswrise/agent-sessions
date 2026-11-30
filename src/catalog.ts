@@ -23,7 +23,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import packageJson from "../package.json" with { type: "json" };
-import { parseDashboardSettings, type DashboardSettings, isStatus, type EventKind, type SearchCoverage, type SearchResult, type SessionEvent, type MarkPatch, type Session, type SessionStatus, type SourceDiagnostic, type Tool, type Transcript, type TranscriptMessage } from "./contracts.ts";
+import { parseDashboardSettings, type DashboardSettings, isStatus, type EventKind, type SearchCoverage, type SearchResult, type SessionClient, type SessionEvent, type MarkPatch, type Session, type SessionStatus, type SourceDiagnostic, type Tool, type Transcript, type TranscriptMessage } from "./contracts.ts";
 import { homeDirectory, readText, userDataDirectory } from "./paths.ts";
 import { archiveAction } from "./resume.ts";
 import { readSources, realContained, realPath, withRealpathMemo, type ArchiveSource } from "./sources.ts";
@@ -1365,6 +1365,7 @@ class AgyAdapter extends JsonlAdapter {
     private csrfToken: string | null = null,
     private archive = false,
     private snapshotDirectory = "",
+    readonly client?: SessionClient,
   ) {
     super(root, archive);
     this.dbFile = join(root, "conversation_summaries.db");
@@ -1680,7 +1681,8 @@ export class SessionCatalog {
     const claude = join(home, ".claude", "projects");
     const codex = join(home, ".codex");
     const pi = join(home, ".pi", "agent", "sessions");
-    const agy = join(home, ".gemini", "antigravity-cli");
+    const agyCli = join(home, ".gemini", "antigravity-cli");
+    const agyApp = join(home, ".gemini", "antigravity");
     const rg = options.rgPath === undefined ? Bun.which("rg") : options.rgPath;
     const dataDirectory = options.dataDirectory ?? userDataDirectory(home, options.environment, options.platform);
     const useHostEnv = options.home === undefined || options.environment !== undefined;
@@ -1691,12 +1693,13 @@ export class SessionCatalog {
     this.codexPath = options.codexPath === undefined ? Bun.which("codex") : options.codexPath;
     this.dataDirectory = dataDirectory;
     this.liveBindings = [
-      new ClaudeAdapter(claude, rg),
-      new CodexAdapter(join(codex, "sessions"), join(codex, "session_index.jsonl"), join(codex, "state_5.sqlite"),
-        this.codexPath),
-      new PiAdapter(pi),
-      new AgyAdapter(agy, agyLsAddress, agyCsrfToken, false, dataDirectory),
-    ].map((adapter) => ({ adapter, rootId: adapter.tool }));
+      { adapter: new ClaudeAdapter(claude, rg), rootId: "claude" },
+      { adapter: new CodexAdapter(join(codex, "sessions"), join(codex, "session_index.jsonl"), join(codex, "state_5.sqlite"),
+        this.codexPath), rootId: "codex" },
+      { adapter: new PiAdapter(pi), rootId: "pi" },
+      { adapter: new AgyAdapter(agyCli, agyLsAddress, agyCsrfToken, false, dataDirectory, "cli"), rootId: "agy-cli" },
+      { adapter: new AgyAdapter(agyApp, agyLsAddress, agyCsrfToken, false, dataDirectory, "app"), rootId: "agy-app" },
+    ];
     this.bindings = this.liveBindings;
     this.sourcesFile = options.sourcesFile ?? environment.AGENT_SESSIONS_SOURCES_FILE ?? join(userDataDirectory(home, options.environment, options.platform), "sources.json");
     this.explicitSourcesFile = options.sourcesFile !== undefined || environment.AGENT_SESSIONS_SOURCES_FILE !== undefined;
@@ -2050,13 +2053,16 @@ export class SessionCatalog {
       const rootName = file.source && rootCounts.get(file.adapter)!.get(metadata.id)! > 1 ? "" : names.get(file.adapter)?.get(metadata.id);
       const upstream = metadata.upstream_name || rootName || "";
       const name = file.adapter.tool === "codex" || file.adapter.tool === "agy" ? upstream || mark?.name || "" : mark?.name || upstream;
+      const agyClient = !file.source && file.adapter instanceof AgyAdapter ? file.adapter.client : undefined;
       rows.push({
         id,
         ...(file.source ? { session_id: metadata.id, source_id: file.source.id, source_label: file.source.label,
           ...(file.source.scope ? { source_scope: file.source.scope } : {}), source_kind: "archive" as const, root_id: file.rootId,
           primary_action: archiveAction({ tool: file.adapter.tool, cwd: metadata.cwd, path: resolve(file.path) }, file.source, archiveRoots, join(this.home, ".pi", "agent", "sessions"), this.platform) }
+          : agyClient === "app" ? { primary_action: { kind: "path" as const, value: resolve(file.path) } }
           : {}),
         tool: file.adapter.tool,
+        ...(agyClient ? { client: agyClient } : {}),
         source_path: resolve(file.path),
         cwd: metadata.cwd,
         name: oneLine(name, 120),

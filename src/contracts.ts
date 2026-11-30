@@ -3,6 +3,9 @@ import { sourceCopy } from "./sourceCopy.ts";
 export const TOOLS = ["claude", "codex", "pi", "agy"] as const;
 export type Tool = (typeof TOOLS)[number];
 
+export const SESSION_CLIENTS = ["cli", "app"] as const;
+export type SessionClient = (typeof SESSION_CLIENTS)[number];
+
 export const STATUSES = ["", "todo", "in progress", "review", "blocked", "done", "archived"] as const;
 export type SessionStatus = (typeof STATUSES)[number];
 
@@ -15,6 +18,7 @@ export type SourceDiagnostic = { source_id: string; root_id?: string; level: "in
 export interface Session {
   id: string;
   tool: Tool;
+  client?: SessionClient;
   source_path: string;
   cwd: string;
   name: string;
@@ -144,6 +148,13 @@ export interface MarkPatch {
 export const isTool = (value: unknown): value is Tool =>
   typeof value === "string" && TOOLS.includes(value as Tool);
 
+export const isSessionClient = (value: unknown): value is SessionClient =>
+  typeof value === "string" && SESSION_CLIENTS.includes(value as SessionClient);
+
+export function toolLabel(session: { tool: Tool; client?: SessionClient }): string {
+  return session.tool === "agy" && session.client ? `agy ${session.client}` : session.tool;
+}
+
 export const isStatus = (value: unknown): value is SessionStatus =>
   typeof value === "string" && STATUSES.includes(value as SessionStatus);
 
@@ -175,6 +186,7 @@ export function isSessionView(value: unknown): value is SessionView {
     && (value.source_kind === undefined || value.source_kind === "archive")
     && numberFields(value, ["mtime", "birth", "size_kb"])
     && isTool(value.tool) && isStatus(value.status)
+    && (value.client === undefined || isSessionClient(value.client))
     && typeof value.starred === "boolean" && typeof value.archived === "boolean"
     && (value.pinned === undefined || typeof value.pinned === "boolean");
 }

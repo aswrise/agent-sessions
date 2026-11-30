@@ -144,26 +144,61 @@ describe("CLI process seam", () => {
     expect(run(fixture.home, []).stdout.trim()).toBe("fixture snapshot");
   });
 
-  test("lists agy sessions and excludes calling ANTIGRAVITY_CONVERSATION_ID unless --self", async () => {
+  test("lists agy CLI and App sessions with distinct labels and excludes calling ANTIGRAVITY_CONVERSATION_ID unless --self", async () => {
     const fixture = fixtureHome(); cleanups.push(fixture.cleanup);
-    const agyLogs = join(fixture.home, ".gemini/antigravity-cli/brain/agy-cli-1/.system_generated/logs");
-    mkdirSync(agyLogs, { recursive: true });
-    writeFileSync(join(agyLogs, "transcript_full.jsonl"), [
-      JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-25T09:00:00Z", content: "<USER_REQUEST>\nhello agy-cli-needle\n</USER_REQUEST>" }),
+    const agyCliLogs = join(fixture.home, ".gemini/antigravity-cli/brain/agy-cli-1/.system_generated/logs");
+    mkdirSync(agyCliLogs, { recursive: true });
+    writeFileSync(join(agyCliLogs, "transcript_full.jsonl"), [
+      JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-25T09:00:00Z", content: "<USER_REQUEST>\nhello agy-cli-needle shared-agy-needle\n</USER_REQUEST>" }),
       JSON.stringify({ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-25T09:00:01Z", model: "gemini-4-neon-high", content: "agy reply" }),
     ].join("\n") + "\n");
     mkdirSync(join(fixture.home, ".gemini/antigravity-cli/annotations"), { recursive: true });
     writeFileSync(join(fixture.home, ".gemini/antigravity-cli/annotations/agy-cli-1.pbtxt"), 'title:"Agy CLI Title"\n');
 
+    const agyAppLogs = join(fixture.home, ".gemini/antigravity/brain/agy-app-1/.system_generated/logs");
+    mkdirSync(agyAppLogs, { recursive: true });
+    const agyAppFile = join(agyAppLogs, "transcript_full.jsonl");
+    writeFileSync(agyAppFile, [
+      JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-25T09:05:00Z", content: "<USER_REQUEST>\nhello agy-app-needle shared-agy-needle\n</USER_REQUEST>" }),
+      JSON.stringify({ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-25T09:05:01Z", model: "gemini-4-neon-high", content: "agy app reply" }),
+    ].join("\n") + "\n");
+    mkdirSync(join(fixture.home, ".gemini/antigravity/annotations"), { recursive: true });
+    writeFileSync(join(fixture.home, ".gemini/antigravity/annotations/agy-app-1.pbtxt"), 'title:"Agy App Title"\n');
+
+    const listedText = run(fixture.home, ["list", "agy"]);
+    expect(listedText.exitCode).toBe(0);
+    expect(listedText.stdout).toContain("agy cli");
+    expect(listedText.stdout).toContain("agy app");
+    expect(listedText.stdout).toContain("agy -r agy-cli-1");
+    expect(listedText.stdout).toContain(agyAppFile);
+
     const listed = run(fixture.home, ["list", "agy", "--json"]);
     expect(listed.exitCode).toBe(0);
-    expect(JSON.parse(listed.stdout).sessions).toMatchObject([{
+    const sessions = JSON.parse(listed.stdout).sessions;
+    expect(sessions).toHaveLength(2);
+    expect(sessions.find((s: { id: string }) => s.id === "agy-cli-1")).toMatchObject({
       id: "agy-cli-1",
       tool: "agy",
+      client: "cli",
       name: "Agy CLI Title",
       model: "gemini-4-neon-high",
       resume_command: "cd -- '?' && agy -r agy-cli-1 --model gemini-4-neon-high",
-    }]);
+    });
+    const appSession = sessions.find((s: { id: string }) => s.id === "agy-app-1");
+    expect(appSession).toMatchObject({
+      id: "agy-app-1",
+      tool: "agy",
+      client: "app",
+      name: "Agy App Title",
+      model: "gemini-4-neon-high",
+      primary_action: { kind: "path", value: agyAppFile },
+    });
+    expect(appSession.resume_command).toBeUndefined();
+
+    const foundBoth = run(fixture.home, ["find", "shared-agy-needle"]);
+    expect(foundBoth.exitCode).toBe(0);
+    expect(foundBoth.stdout).toContain("agy cli");
+    expect(foundBoth.stdout).toContain("agy app");
 
     expect(JSON.parse(run(fixture.home, ["find", "agy-cli-needle", "--json"], undefined, { ANTIGRAVITY_CONVERSATION_ID: "agy-cli-1" }).stdout).total).toBe(0);
     expect(JSON.parse(run(fixture.home, ["find", "agy-cli-needle", "--self", "--json"], undefined, { ANTIGRAVITY_CONVERSATION_ID: "agy-cli-1" }).stdout).total).toBe(1);

@@ -586,6 +586,49 @@ describe("dashboard", () => {
     wrapper.unmount();
   });
 
+  test("renders agy cli and agy app pills, detail meta, and non-archive App path copy label and toast", async () => {
+    const cliRow: SessionView = { ...makeRow(2), id: "agy-cli-1", tool: "agy", client: "cli", name: "CLI Session", model: "gemini-4-neon-high", resume_command: "cd -- /tmp && agy -r agy-cli-1" };
+    const { resume_command: _, ...appBase } = makeRow(1);
+    const appRow: SessionView = { ...appBase, id: "agy-app-1", tool: "agy", client: "app", name: "App Session", model: "gemini-4-neon-high", primary_action: { kind: "path", value: "/home/fixture/.gemini/antigravity/brain/agy-app-1/.system_generated/logs/transcript_full.jsonl" } };
+    const sessions = [cliRow, appRow];
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("/api/sessions")) return response({ generatedAt: new Date(0).toISOString(), home: "/home/fixture", sessions });
+      if (url.startsWith("/api/session?")) {
+        const id = new URL(url, "http://local").searchParams.get("id");
+        return response({ ...sessions.find((s) => s.id === id), messages: [{ role: "user", text: "hi", timestamp: "" }] });
+      }
+      return response({ ok: true });
+    });
+    const wrapper = mount(App, { attachTo: document.body });
+    await flushPromises();
+
+    const rows = wrapper.findAll("tbody tr.row");
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.get(".tool-pill.agy.agy-cli").text()).toBe("agy cli");
+    expect(rows[0]!.attributes("title")).toBe("复制恢复命令");
+    expect(rows[1]!.get(".tool-pill.agy.agy-app").text()).toBe("agy app");
+    expect(rows[1]!.attributes("title")).toBe("复制源文件路径");
+
+    await rows[1]!.trigger("click");
+    expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith(appRow.primary_action!.value);
+    expect(wrapper.get("#toast").text()).toBe("已复制源文件路径");
+
+    await rows[1]!.get(".nm").trigger("click");
+    const appNameInput = rows[1]!.get<HTMLInputElement>("input[aria-label='名称']");
+    await appNameInput.setValue("Renamed App");
+    await appNameInput.trigger("keydown", { key: "Enter" });
+    await flushPromises();
+    expect(wrapper.get("#toast").text()).toBe("已同步 agy app Session 名称");
+
+    await rows[1]!.get("[aria-label='打开详情页']").trigger("click");
+    await flushPromises();
+    expect(wrapper.get(".detail-meta").text()).toContain("agy app");
+    expect(wrapper.get("#detail").text()).toContain("Antigravity App 会话不支持 CLI 恢复命令");
+    expect(wrapper.findAll("#detail button").some((b) => b.text() === "复制源文件路径")).toBe(true);
+    wrapper.unmount();
+  });
+
   test("ignores IME composition Enter and Escape in inline edits and deep search", async () => {
     const wrapper = mount(App, { attachTo: document.body });
     await flushPromises();

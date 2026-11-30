@@ -11,6 +11,7 @@ import {
   parseSessionsEnvelope,
   parseTranscriptView,
   STATUSES,
+  toolLabel,
   type SessionStatus,
   type SourceDiagnostic,
   type SessionView,
@@ -540,7 +541,7 @@ async function finishEdit(row: SessionView, field: Editing["field"], save: boole
   const route = field === "name" ? "/rename" : "/star";
   const body = field === "name" ? { name: value } : { note: value };
   const success = field === "name" && (row.tool === "codex" || row.tool === "agy")
-    ? `已同步 ${row.tool === "codex" ? "Codex" : "agy"} Session 名称`
+    ? `已同步 ${row.tool === "codex" ? "Codex" : toolLabel(row)} Session 名称`
     : "已保存";
   await persist(row, route, body, () => { row[field] = value; }, success);
 }
@@ -604,12 +605,15 @@ async function copyAction(row: SessionView | TranscriptView): Promise<void> {
   try {
     await navigator.clipboard.writeText(row.primary_action?.value ?? row.resume_command ?? "");
     clipboardError.value = "";
-    showToast(sourceCopy.actions[row.primary_action?.kind ?? "resume"].success);
+    const kind = row.primary_action?.kind ?? "resume";
+    showToast(kind === "path" && row.source_kind !== "archive" ? "已复制源文件路径" : sourceCopy.actions[kind].success);
   } catch { clipboardError.value = "复制失败，请允许剪贴板访问后重试"; }
 }
 
 function copyLabel(row: SessionView | TranscriptView): string {
-  return sourceCopy.actions[row.primary_action?.kind ?? "resume"].label;
+  const kind = row.primary_action?.kind ?? "resume";
+  if (kind === "path" && row.source_kind !== "archive") return sourceCopy.copySourcePath;
+  return sourceCopy.actions[kind].label;
 }
 
 async function copySourcePath(row: SessionView | TranscriptView): Promise<void> {
@@ -1030,7 +1034,7 @@ onBeforeUnmount(() => {
             <td class="starcell"><button type="button" class="rowbtn starbtn" :disabled="pending.has(row.id)" :aria-label="row.starred ? '取消标记' : '标记重要'" :title="row.starred ? '取消标记' : '标记重要'" @click.stop="toggleStar(row)">{{ row.starred ? "★" : "☆" }}</button></td>
             <td class="dt" @mouseenter="showTextPreview($event, `${row.id}:mtime`, `更新 ${formatDate(row.mtime)}　创建 ${formatDate(row.birth)}　${formatSize(row.size_kb)}`)" @mouseleave="schedulePreviewHide">{{ formatDate(row.mtime) }}</td>
             <td class="modelcell" @mouseenter="showTextPreview($event, `${row.id}:model`, row.model || '无模型')" @mouseleave="schedulePreviewHide">
-              <span class="tool-pill" :class="row.tool">{{ row.tool }}</span><span class="model-name">{{ shortModel(row.model) }}</span>
+              <span class="tool-pill" :class="[row.tool, row.client ? `${row.tool}-${row.client}` : '']">{{ toolLabel(row) }}</span><span class="model-name">{{ shortModel(row.model) }}</span>
             </td>
             <td class="sessioncell">
               <div class="line1">
@@ -1089,9 +1093,10 @@ onBeforeUnmount(() => {
           <button type="button" class="f act" @click="copySourcePath(detail)">{{ copiedPathId === detail.id ? "已复制源文件路径" : sourceCopy.copySourcePath }}</button>
           <span v-if="resumeCopyBlocked(detail)" class="resume-blocked">{{ resumeBlockedReason(detail) }}</span>
           <div class="detail-title">{{ detail.name || detail.first_msg || detail.id }}</div>
-          <div class="detail-meta mono">{{ detail.tool }} · {{ detail.model || "无模型" }} · {{ shortPath(detail.cwd) }} · {{ formatSize(detail.size_kb) }}<template v-if="detail.source_kind === 'archive'"> · {{ detail.source_label }} · {{ detail.session_id }}</template></div>
+          <div class="detail-meta mono">{{ toolLabel(detail) }} · {{ detail.model || "无模型" }} · {{ shortPath(detail.cwd) }} · {{ formatSize(detail.size_kb) }}<template v-if="detail.source_kind === 'archive'"> · {{ detail.source_label }} · {{ detail.session_id }}</template></div>
           <p v-if="detail.primary_action?.kind === 'fork'">{{ sourceCopy.forkHelp }}</p>
-          <p v-else-if="detail.primary_action?.kind === 'path'">{{ sourceCopy.pathHelp }}</p>
+          <p v-else-if="detail.primary_action?.kind === 'path' && detail.source_kind === 'archive'">{{ sourceCopy.pathHelp }}</p>
+          <p v-else-if="detail.primary_action?.kind === 'path'">{{ sourceCopy.appPathHelp }}</p>
           <div v-if="copies(detail).length > 1">{{ sourceCopy.otherCopies }}：<button v-for="copy in copies(detail).filter((row) => row.id !== detail!.id)" :key="copy.id" type="button" class="f act" @click="openDetail(copy.id)">{{ copy.source_label ?? sourceCopy.live }} · {{ copy.root_id ?? copy.tool }}</button></div>
         </div>
         <div class="msglist" @click="previewLocalLink($event)">
@@ -1209,7 +1214,7 @@ main{max-width:1760px;margin:0 auto;padding:0 32px 56px}
 #list{overflow-x:auto;border:1px solid var(--obsidian);border-radius:14px;background:var(--carbon);
   box-shadow:0 16px 40px rgba(0,0,0,.08)}
 table{width:100%;min-width:1040px;border-collapse:collapse;table-layout:fixed}
-col.c-star{width:36px}col.c-date{width:92px}col.c-model{width:158px}
+col.c-star{width:36px}col.c-date{width:92px}col.c-model{width:176px}
 col.c-stat{width:72px}col.c-path{width:190px}col.c-ops{width:176px}
 .select-button{display:inline-flex;align-items:center;justify-content:space-between;gap:8px;max-width:240px;height:34px;
   padding:0 10px;border:1px solid var(--input-line);border-radius:9px;background:var(--input-bg);
@@ -1285,6 +1290,7 @@ td.opscell{padding-right:6px}
 .tool-pill.claude{color:#e9a884;background:rgba(222,137,91,.1)}
 .tool-pill.pi{color:#76d5b0;background:rgba(77,190,147,.1)}
 .tool-pill.agy{color:#7dd3fc;background:rgba(56,189,248,.11)}
+.tool-pill.agy-app{color:#c4b5fd;background:rgba(167,139,250,.13)}
 td.starcell{padding-left:3px;padding-right:3px;text-align:center}
 .rowbtn{display:inline-grid;place-items:center;min-width:28px;height:28px;padding:0 7px;border:0;border-radius:7px;
   background:transparent;color:var(--ash);font:inherit;font-size:11px;cursor:pointer;

@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { CatalogError, SessionCatalog, type Excerpt, type ExcerptSpec, type SessionQuery } from "./catalog.ts";
-import { isTool, type MatchKind, type SearchCoverage, type SearchHit, type SearchResult, type Session, type Tool } from "./contracts.ts";
+import { isTool, toolLabel, type MatchKind, type SearchCoverage, type SearchHit, type SearchResult, type Session, type Tool } from "./contracts.ts";
 import { primaryAction, withResumeCommand } from "./resume.ts";
 import { serveResident, startDashboard, stopDashboard } from "./lifecycle.ts";
 import { homeDirectory, userDataDirectory } from "./paths.ts";
@@ -46,7 +46,7 @@ function stamp(epoch: number): string {
 }
 
 function printEntry(row: Session, snippet?: string): void {
-  console.log(`${row.starred ? "★" : " "} [${stamp(row.mtime)}] ${row.tool.padEnd(6)} ${row.cwd}`);
+  console.log(`${row.starred ? "★" : " "} [${stamp(row.mtime)}] ${toolLabel(row).padEnd(7)} ${row.cwd}`);
   console.log(`    ${snippet ?? (row.name || row.first_msg)}`);
   console.log(`    ↳ ${primaryAction(row).value}\n`);
 }
@@ -122,7 +122,7 @@ function coverageLine(coverage: SearchCoverage): string {
 const LISTED = 5;
 
 function header(row: Session, id: string): string {
-  return `${id} ${row.tool} ${stamp(row.mtime)} ${tildePath(row.cwd)}  ${line(row.name || row.first_msg, 80)}`;
+  return `${id} ${toolLabel(row)} ${stamp(row.mtime)} ${tildePath(row.cwd)}  ${line(row.name || row.first_msg, 80)}`;
 }
 
 function printMatch(row: SearchResult): void {

@@ -16,6 +16,7 @@ export const sourceCopy = {
   footer: "点击行复制恢复命令、归档路径或新建分支命令，悬停行显示操作，首条消息悬停预览对话",
   forkHelp: "复制后可在映射目录新建 pi 分支。后续记录写入独立继续目录，归档原件保持只读。",
   pathHelp: "此归档只提供文件路径，可阅读和检索。复制不会启动工具。",
+  appPathHelp: "Antigravity App 会话不支持 CLI 恢复命令，点击可复制源文件路径。",
   errors: {
     absolutePath: "路径必须是绝对路径或 ~/ 路径",
     schema: "来源配置需要 version: 1 和 sources 数组",

@@ -1,15 +1,35 @@
 import { describe, expect, test } from "bun:test";
-import { parseDashboardSettings, isStatus, isTool, parseSearchEnvelope, parseSessionsEnvelope, parseTranscriptView, STATUSES, TOOLS } from "../src/contracts.ts";
+import { isSessionClient, isSessionView, isStatus, isTool, parseDashboardSettings, parseSearchEnvelope, parseSessionsEnvelope, parseTranscriptView, SESSION_CLIENTS, STATUSES, toolLabel, TOOLS } from "../src/contracts.ts";
 
 describe("shared contracts", () => {
-  test("accept only supported tools and statuses", () => {
+  test("accept only supported tools, clients, and statuses", () => {
     expect(TOOLS).toEqual(["claude", "codex", "pi", "agy"]);
+    expect(SESSION_CLIENTS).toEqual(["cli", "app"]);
     expect(STATUSES).toEqual(["", "todo", "in progress", "review", "blocked", "done", "archived"]);
     expect(isTool("codex")).toBe(true);
     expect(isTool("agy")).toBe(true);
     expect(isTool("other")).toBe(false);
+    expect(isSessionClient("cli")).toBe(true);
+    expect(isSessionClient("app")).toBe(true);
+    expect(isSessionClient("web")).toBe(false);
+    expect(toolLabel({ tool: "agy", client: "cli" })).toBe("agy cli");
+    expect(toolLabel({ tool: "agy", client: "app" })).toBe("agy app");
+    expect(toolLabel({ tool: "agy" })).toBe("agy");
+    expect(toolLabel({ tool: "claude", client: "cli" })).toBe("claude");
     expect(isStatus("review")).toBe(true);
     expect(isStatus("waiting")).toBe(false);
+  });
+
+  test("validates optional session client on SessionView", () => {
+    const base = {
+      id: "agy-1", tool: "agy", source_path: "/tmp/t.jsonl", cwd: "/tmp", name: "t", first_msg: "hi",
+      mtime: 1, birth: 1, size_kb: 1, model: "m", starred: false, star_note: "", archived: false, status: "",
+      resume_command: "agy -r agy-1",
+    };
+    expect(isSessionView(base)).toBe(true);
+    expect(isSessionView({ ...base, client: "cli" })).toBe(true);
+    expect(isSessionView({ ...base, client: "app", resume_command: undefined, primary_action: { kind: "path", value: "/tmp/t.jsonl" } })).toBe(true);
+    expect(isSessionView({ ...base, client: "desktop" })).toBe(false);
   });
 
   test("reject malformed HTTP boundary values", () => {
