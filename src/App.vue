@@ -533,6 +533,8 @@ function startEdit(row: SessionView, field: Editing["field"]): void {
 
 async function finishEdit(row: SessionView, field: Editing["field"], save: boolean): Promise<void> {
   if (editing.value?.id !== row.id || editing.value.field !== field) return;
+  imeComposing = false;
+  imeEndedAt = 0;
   const old = row[field];
   const value = editValue.value.trim();
   editing.value = undefined;
