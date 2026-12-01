@@ -708,6 +708,11 @@ describe("SessionCatalog search robustness", () => {
     mkdirSync(join(agyRoot, "annotations"), { recursive: true });
     // Octal UTF-8 for "中" is \344\270\255
     writeFileSync(join(agyRoot, "annotations/agy-main.pbtxt"), 'title:"Agy \\344\\270\\255 Title"  plan_execute:true\n');
+    const historyWs = join(home, "work/history");
+    writeFileSync(join(agyRoot, "history.jsonl"), [
+      { display: "compact fallback", workspace: historyWs, conversationId: "agy-compact" },
+      { display: "main agy question", workspace: join(home, "elsewhere"), conversationId: "agy-main" },
+    ].map((record) => JSON.stringify(record)).join("\n") + "\n");
 
     const rows = (await catalog.list({ fresh: true })).filter((row) => row.tool === "agy");
     expect(rows.map((row) => row.id).sort()).toEqual(["agy-compact", "agy-main"]);
@@ -719,6 +724,7 @@ describe("SessionCatalog search robustness", () => {
       first_msg: "main agy question",
       model: "gemini-4-neon-high",
     });
+    expect(rows.find((row) => row.id === "agy-compact")!.cwd).toBe(historyWs);
 
     const detail = await catalog.detail("agy-main");
     expect(detail.messages.map(({ role, text }) => ({ role, text }))).toEqual([

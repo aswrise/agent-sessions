@@ -1354,6 +1354,7 @@ class AgyAdapter extends JsonlAdapter {
 
   private dbFile: string;
   private annotationsDir: string;
+  private historyFile: string;
   private meta = new Map<string, AgySummaryMeta>();
   private names = new Map<string, string>();
   private namesSignature = "";
@@ -1370,6 +1371,7 @@ class AgyAdapter extends JsonlAdapter {
     super(root, archive);
     this.dbFile = join(root, "conversation_summaries.db");
     this.annotationsDir = join(root, "annotations");
+    this.historyFile = join(root, "history.jsonl");
   }
 
   override parseJob(paths: string[]): ArchiveParseJob {
@@ -1413,14 +1415,14 @@ class AgyAdapter extends JsonlAdapter {
   }
 
   loadNames(): Map<string, string> {
-    if (this.archive && [this.dbFile, `${this.dbFile}-wal`, `${this.dbFile}-shm`, this.annotationsDir]
+    if (this.archive && [this.dbFile, `${this.dbFile}-wal`, `${this.dbFile}-shm`, this.annotationsDir, this.historyFile]
       .some((path) => existsSync(path) && !this.allowed(path))) {
       this.meta.clear();
       this.names.clear();
       this.namesSignature = "unavailable";
       return new Map();
     }
-    const dbSig = [this.dbFile, `${this.dbFile}-wal`].map((path) => {
+    const dbSig = [this.dbFile, `${this.dbFile}-wal`, this.historyFile].map((path) => {
       try { const stat = statSync(path); return `${stat.ctimeMs}:${stat.mtimeMs}:${stat.size}`; } catch { return ""; }
     });
     let annFiles: string[] = [];
@@ -1503,6 +1505,17 @@ class AgyAdapter extends JsonlAdapter {
         if (!match) continue;
         const id = basename(file, ".pbtxt"), title = unescapePbtxtString(match[1]!);
         if (title) ensure(id).title = title;
+      } catch {}
+    }
+
+    // CLI 会话的 workspace_uris 可能为空，history.jsonl 每条输入都记了 workspace
+    if (existsSync(this.historyFile)) {
+      try {
+        for (const line of readFileSync(this.historyFile, "utf8").split("\n")) {
+          const record = parseRecord(line);
+          const id = stringValue(record?.conversationId), cwd = stringValue(record?.workspace);
+          if (id && cwd && isAbsolute(cwd) && !meta.get(id)?.cwd) ensure(id).cwd = cwd;
+        }
       } catch {}
     }
 
