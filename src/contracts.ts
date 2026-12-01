@@ -104,20 +104,15 @@ export interface MatchSummary {
 }
 
 /**
- * Every candidate file lands in exactly one bucket: attributed to a result, or one of the counts below.
- * A candidate is a file with a raw hit, or an unreadable file, whose owner could still hold every term.
+ * Coverage summary for an indexed search: scoped indexed files, matched files,
+ * unreadable files/directories, matched orphans, and any archive tool_output evictions.
  */
 export interface SearchCoverage {
-  scanned_files: number;
-  candidate_files: number;
-  /** Raw hit, but no readable event in the file holds a term (padding, unprojected records). */
-  unclassified_files: number;
-  /** Some terms in readable events, but no readable event of the owner holds the rest. */
-  partial_files: number;
-  injected_only_files: number;
-  /** ripgrep or the parser could not read the file; listed in `unreadable`. */
+  indexed_files: number;
+  matched_files: number;
   unreadable_files: number;
   orphan_files: number;
+  evicted_tool_out_files: number;
   unreadable: string[];
   /** Most hits first. */
   orphans: { path: string; label: string; hits: number }[];

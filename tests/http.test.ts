@@ -84,7 +84,7 @@ describe("Bun HTTP seam", () => {
       total: 1,
       results: [{ id: "codex-b", snippet: "fixture-assistant-codex", resume_command: "cd -- /tmp/beta && codex resume codex-b -m gpt-fixture -c 'model_reasoning_effort=\"high\"'",
         match: { tier: 2, best: [{ kind: "assistant", thread: "main", snippet: "fixture-assistant-codex" }] } }],
-      coverage: { candidate_files: 1, unclassified_files: 0 },
+      coverage: { matched_files: 1, unreadable_files: 0 },
     });
     const phrase = await (await fetch(base + "/api/search?q=" + encodeURIComponent("fixture-user-claude fixture-child-output"))).json();
     expect(phrase.total).toBe(0);
@@ -92,6 +92,17 @@ describe("Bun HTTP seam", () => {
     expect((await fetch(base + "/api/search?q=fixture&limit=0")).status).toBe(400);
     expect((await fetch(base + "/api/search?q=fixture&limit=501")).status).toBe(200);
     expect((await fetch(base + "/api/search?q=fixture&limit=1.5")).status).toBe(400);
+    expect((await fetch(base + "/api/search?q=fixture&offset=-1")).status).toBe(400);
+    expect((await fetch(base + "/api/search?q=fixture&tool=unknown")).status).toBe(400);
+    const page1 = await (await fetch(base + "/api/search?q=fixture&limit=1&offset=0")).json();
+    const page2 = await (await fetch(base + "/api/search?q=fixture&limit=2&offset=1")).json();
+    expect(page1.total).toBe(3);
+    expect(page1.results).toHaveLength(1);
+    expect(page2.total).toBe(3);
+    expect(page2.results).toHaveLength(2);
+    expect(page2.results.map((r: { id: string }) => r.id)).not.toContain(page1.results[0].id);
+    const onlyCodex = await (await fetch(base + "/api/search?q=fixture&tool=codex")).json();
+    expect(onlyCodex.results.map((r: { id: string }) => r.id)).toEqual(["codex-b"]);
   });
 
   test("returns safe JSON when detail parsing fails", async () => {

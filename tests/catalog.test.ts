@@ -44,7 +44,7 @@ describe("SessionCatalog", () => {
 
   test("search excludes malformed, tiny, and Codex subagent files", async () => {
     const { catalog } = setup();
-    const found = await catalog.find({ terms: ["fixture"] }, 2);
+    const found = await catalog.find({ terms: ["fixture"], sort: "time" }, 2);
     expect(found.total).toBe(3);
     expect(found.results.map((result) => result.id)).toEqual([
       "pi-c", "codex-b",
@@ -106,7 +106,7 @@ describe("SessionCatalog", () => {
     expect(await hit("pi-output-needle")).toEqual([{ id: "pi-c", tier: 3, best: { kind: "tool_output", tool: "bash" } }]);
     const duplicate = await catalog.find({ terms: ["codex-duplicate-needle"] });
     expect(duplicate.results).toEqual([]);
-    expect(duplicate.coverage).toMatchObject({ candidate_files: 1, unclassified_files: 1 });
+    expect(duplicate.coverage).toMatchObject({ matched_files: 0, unreadable_files: 0 });
   });
 
   test("ANDs terms across a Session, its child threads, and offloaded tool results", async () => {
@@ -132,27 +132,24 @@ describe("SessionCatalog", () => {
     expect(orphan.coverage).toMatchObject({ orphan_files: 1, orphans: [{ path: join(home, ".codex/sessions/2026/07/14/rollout-subagent.jsonl"), label: "codex-child", hits: 1 }] });
   });
 
-  test("counts injected-only and unprojected hits instead of dropping them", async () => {
+  test("excludes injected-only and unprojected padding hits from the index", async () => {
     const { home, catalog } = setup();
     appendFileSync(join(home, ".claude/projects/-tmp-alpha/claude-a.jsonl"), JSON.stringify({
       type: "user", message: { role: "user", content: "# AGENTS.md instructions\ninjected-needle" },
     }) + "\n");
     const injected = await catalog.find({ terms: ["injected-needle"] });
     expect(injected.results).toEqual([]);
-    expect(injected.coverage).toMatchObject({ candidate_files: 1, injected_only_files: 1, unclassified_files: 0 });
+    expect(injected.coverage).toMatchObject({ matched_files: 0, unreadable_files: 0 });
 
     const padding = await catalog.find({ terms: ["x".repeat(50)] });
     expect(padding.results).toEqual([]);
-    const { coverage } = padding;
-    expect(coverage.candidate_files).toBe(coverage.unclassified_files + coverage.injected_only_files + coverage.orphan_files);
-    // Every padded JSONL file: three rows, three Codex threads, one Claude subagent; the offloaded .txt has no padding.
-    expect(coverage).toMatchObject({ scanned_files: 8, candidate_files: 7 });
+    expect(padding.coverage).toMatchObject({ indexed_files: 8, matched_files: 0, unreadable_files: 0 });
   });
 
   test("filters by time, tool, cwd, and excluded ids before scanning", async () => {
     const { catalog } = setup();
     const ids = async (query: Partial<Parameters<typeof catalog.find>[0]>) =>
-      (await catalog.find({ terms: ["fixture"], ...query }, 10)).results.map(({ id }) => id);
+      (await catalog.find({ terms: ["fixture"], sort: "time", ...query }, 10)).results.map(({ id }) => id);
     const rows = await catalog.list({ fresh: true }), codex = rows.find(({ id }) => id === "codex-b")!;
     expect(await ids({ tools: ["codex", "pi"] })).toEqual(["pi-c", "codex-b"]);
     expect(await ids({ cwd: "/tmp/beta" })).toEqual(["codex-b"]);
@@ -258,37 +255,13 @@ describe("SessionCatalog", () => {
     expect(JSON.parse(readFileSync(join(home, ".local/share/session-snapshots/stars.json"), "utf8"))["claude-a"]).toBeUndefined();
   });
 
-  test("scans Claude titles once, then only rescans changed files", async () => {
-    const fixture = fixtureHome();
-    cleanups.push(fixture.cleanup);
-    const realRg = Bun.which("rg")!;
-    const counter = join(fixture.home, "rg-calls");
-    const fail = join(fixture.home, "rg-fail");
-    const fakeRg = join(fixture.home, "rg");
-    writeFileSync(fakeRg, `#!/bin/sh
-printf '%s\\n' "$*" >> '${counter}'
-[ -f '${fail}' ] && exit 2
-exec '${realRg}' "$@"
-`);
-    chmodSync(fakeRg, 0o755);
-    const catalog = new SessionCatalog({ home: fixture.home, rgPath: fakeRg });
-
+  test("extracts Claude custom-title incrementally when files change without spawning rg", async () => {
+    const { home, catalog } = setup();
     await catalog.list({ fresh: true });
-    await catalog.list({ fresh: true });
-    expect(readFileSync(counter, "utf8").trim().split("\n")).toHaveLength(1);
-
-    appendFileSync(join(fixture.home, ".claude/projects/-tmp-alpha/claude-a.jsonl"),
+    appendFileSync(join(home, ".claude/projects/-tmp-alpha/claude-a.jsonl"),
       JSON.stringify({ type: "custom-title", customTitle: "Incremental title", sessionId: "claude-a" }) + "\n");
     expect((await catalog.list({ fresh: true })).find(({ id }) => id === "claude-a")?.name).toBe("Incremental title");
-    expect(readFileSync(counter, "utf8").trim().split("\n")).toHaveLength(2);
-
-    writeFileSync(fail, "fail");
-    appendFileSync(join(fixture.home, ".claude/projects/-tmp-alpha/claude-a.jsonl"),
-      JSON.stringify({ type: "custom-title", customTitle: "Retried title", sessionId: "claude-a" }) + "\n");
-    expect((await catalog.list({ fresh: true })).find(({ id }) => id === "claude-a")?.name).toBe("Incremental title");
-    rmSync(fail);
-    expect((await catalog.list({ fresh: true })).find(({ id }) => id === "claude-a")?.name).toBe("Retried title");
-    expect(readFileSync(counter, "utf8").trim().split("\n")).toHaveLength(4);
+    expect((await catalog.find({ terms: ["Incremental title"] })).results.map(({ id }) => id)).toEqual(["claude-a"]);
   });
 
   test("uses the Codex SQLite index when rollout metadata is unreadable", async () => {
@@ -489,14 +462,14 @@ describe("SessionCatalog search robustness", () => {
     expect((await catalog.find({ terms: ["pi-output-secret"] })).results.map(({ id }) => id)).toEqual(["pi-c"]);
   });
 
-  test("scans every file when a search spans more than one ripgrep batch", async () => {
+  test("indexes and searches across 140+ tool-result files", async () => {
     const { home, catalog } = setup();
     const directory = join(home, ".claude/projects/-tmp-alpha/claude-a/tool-results");
     for (let index = 0; index < 140; index++) writeFileSync(join(directory, `r${String(index).padStart(3, "0")}.txt`), `filler\nbatch-needle ${index}\n`);
     const { results, coverage } = await catalog.find({ terms: ["batch-needle"] });
     expect(results.map(({ id }) => id)).toEqual(["claude-a"]);
     expect(results[0]!.match.threads.length).toBe(140);
-    expect(coverage).toMatchObject({ scanned_files: 148, candidate_files: 140, unreadable_files: 0 });
+    expect(coverage).toMatchObject({ indexed_files: 148, matched_files: 140, unreadable_files: 0 });
   });
 
   test("survives a child chain that loops back on itself", async () => {
@@ -526,7 +499,6 @@ describe("SessionCatalog search robustness", () => {
       expect(blocked.results).toEqual([]);
       expect(blocked.coverage).toMatchObject({ unreadable_files: 2 });
       expect([...blocked.coverage.unreadable].sort()).toEqual([offloaded, subagents].sort());
-      expect(blocked.coverage.candidate_files).toBe(2);
     } finally {
       chmodSync(subagents, 0o755);
       chmodSync(offloaded, 0o644);
@@ -548,7 +520,7 @@ describe("SessionCatalog search robustness", () => {
     ]) + padding);
     const split = await catalog.find({ terms: ["segment-old-needle", "segment-new-needle"] });
     expect(split.results.map(({ id }) => id)).toEqual(["seg-new"]);
-    expect(split.coverage.candidate_files).toBe(split.coverage.partial_files + 2);
+    expect(split.coverage.unreadable_files).toBe(0);
     const excerpt = await catalog.excerpt("seg-new", { around: ["segment-old-needle"] });
     expect(excerpt.windows.map(({ thread, hits }) => ({ thread, hits }))).toEqual([{ thread: "main", hits: [0] }]);
   });
@@ -571,14 +543,13 @@ describe("SessionCatalog search robustness", () => {
     expect(coverage.unreadable_files).toBe(0);
   });
 
-  test("searches .jsonl.zst in process when the zstd program ripgrep needs is missing", async () => {
+  test("searches .jsonl.zst natively in process without any external rg or zstd binary", async () => {
     const { home } = setup();
     const rollout = join(home, ".codex/sessions/2026/07/14/rollout-codex-b.jsonl");
     writeFileSync(rollout + ".zst", Bun.zstdCompressSync(readFileSync(rollout)));
     rmSync(rollout);
-    // Bun.which and Bun.spawn read the PATH the process started with, so run find in a child without zstd.
     const script = `const { SessionCatalog } = await import(${JSON.stringify(pathToFileURL(join(import.meta.dir, "../src/catalog.ts")).href)});
-      const { results, coverage } = await new SessionCatalog({ home: ${JSON.stringify(home)}, rgPath: ${JSON.stringify(Bun.which("rg"))} }).find({ terms: ["FIXTURE-ASSISTANT-CODEX"] });
+      const { results, coverage } = await new SessionCatalog({ home: ${JSON.stringify(home)} }).find({ terms: ["FIXTURE-ASSISTANT-CODEX"] });
       console.log(JSON.stringify({ ids: results.map(({ id }) => id), unreadable: coverage.unreadable_files }));`;
     const child = Bun.spawnSync([process.execPath, "-e", script], { env: { PATH: "/nonexistent", HOME: home } });
     expect(JSON.parse(child.stdout.toString())).toEqual({ ids: ["codex-b"], unreadable: 0 });
@@ -601,15 +572,15 @@ describe("SessionCatalog search robustness", () => {
     expect(open() - before).toBeLessThan(5);
   });
 
-  test("separates owners that hold only some terms in readable events from raw hits with no readable event", async () => {
+  test("keeps unprojected records out of search results", async () => {
     const { home, catalog } = setup();
     appendFileSync(join(home, ".codex/sessions/2026/07/14/rollout-codex-b.jsonl"), lines([
       { type: "event_msg", timestamp: "t1", payload: { type: "item_completed", item: { type: "AgentMessage", text: "unprojected-needle" } } },
     ]));
     const { results, coverage } = await catalog.find({ terms: ["fixture-user-codex", "unprojected-needle"] });
     expect(results).toEqual([]);
-    expect(coverage).toMatchObject({ candidate_files: 1, partial_files: 1, unclassified_files: 0 });
-    expect((await catalog.find({ terms: ["unprojected-needle"] })).coverage).toMatchObject({ candidate_files: 1, partial_files: 0, unclassified_files: 1 });
+    expect(coverage.unreadable_files).toBe(0);
+    expect((await catalog.find({ terms: ["unprojected-needle"] })).results).toEqual([]);
   });
 
   test("keeps a window for every term when the window limit cuts the rest", async () => {
@@ -734,9 +705,9 @@ describe("SessionCatalog search robustness", () => {
 
     // Envelopes/injected records do not leak into search results, while tool outputs and child threads match.
     expect((await catalog.find({ terms: ["meta-only-needle"] })).results).toEqual([]);
-    expect((await catalog.find({ terms: ["hook-injected-needle"] })).coverage).toMatchObject({ injected_only_files: 1, unclassified_files: 0 });
-    expect((await catalog.find({ terms: ["checkpoint-injected-needle"] })).coverage).toMatchObject({ injected_only_files: 1, unclassified_files: 0 });
-    expect((await catalog.find({ terms: ["future-noise-needle"] })).coverage).toMatchObject({ unclassified_files: 1 });
+    expect((await catalog.find({ terms: ["hook-injected-needle"] })).results).toEqual([]);
+    expect((await catalog.find({ terms: ["checkpoint-injected-needle"] })).results).toEqual([]);
+    expect((await catalog.find({ terms: ["future-noise-needle"] })).results).toEqual([]);
     expect((await catalog.find({ terms: ["compact-only-needle"] })).results).toEqual([]);
     expect((await catalog.find({ terms: ["agy-child-needle"] })).results.map(({ id, match }) => ({ id, threads: match.threads }))).toEqual([
       { id: "agy-main", threads: [{ thread: "agy-child", label: "Codebase Researcher", hits: 1 }] },

@@ -86,10 +86,14 @@ const keyword = ref("");
 const effectiveKeyword = ref("");
 const searchMode = ref<SearchMode>("normal");
 const deepSearching = ref(false);
+const deepLoadingMore = ref(false);
 const deepSearched = ref(false);
 const deepTotal = ref(0);
+const deepLoadedCount = ref(0);
 const deepIds = ref(new Set<string>());
+const deepOrder = ref(new Map<string, number>());
 const deepSnippets = ref(new Map<string, string>());
+const hasMoreDeep = computed(() => searchMode.value === "deep" && deepSearched.value && deepLoadedCount.value < deepTotal.value);
 const path = ref("");
 const model = ref("");
 const modelExpanded = ref(false);
@@ -516,7 +520,11 @@ const filtered = computed(() => {
     if (searchMode.value === "deep" && deepSearched.value) return deepIds.value.has(row.id);
     return !query || `${row.id} ${row.session_id ?? ""} ${row.source_path} ${row.name} ${row.star_note} ${row.first_msg}`.toLowerCase().includes(query);
   });
-  const sorted = !sortKey.value ? result.sort((left, right) => right.mtime - left.mtime) : result.sort((left, right) => {
+  const sorted = !sortKey.value
+    ? (searchMode.value === "deep" && deepSearched.value
+      ? result.sort((left, right) => (deepOrder.value.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (deepOrder.value.get(right.id) ?? Number.MAX_SAFE_INTEGER))
+      : result.sort((left, right) => right.mtime - left.mtime))
+    : result.sort((left, right) => {
     const a = left[sortKey.value as SortKey];
     const b = right[sortKey.value as SortKey];
     return (a < b ? -1 : a > b ? 1 : 0) * (sortAscending.value ? 1 : -1);
@@ -621,10 +629,25 @@ async function loadArchive(): Promise<void> {
 function resetDeepSearch(): void {
   deepSearchRequest++;
   deepSearching.value = false;
+  deepLoadingMore.value = false;
   deepSearched.value = false;
   deepTotal.value = 0;
+  deepLoadedCount.value = 0;
   deepIds.value = new Set();
+  deepOrder.value = new Map();
   deepSnippets.value = new Map();
+}
+
+function buildDeepSearchUrl(query: string, offset = 0): string {
+  const parts = [`q=${encodeURIComponent(query)}`];
+  if (offset > 0) parts.push(`offset=${offset}`);
+  if (isTool(tab.value)) parts.push(`tool=${encodeURIComponent(tab.value)}`);
+  if (path.value) parts.push(`cwd=${encodeURIComponent(path.value)}`);
+  const since = toEpoch(updatedFrom.value);
+  if (since !== undefined) parts.push(`since=${since}`);
+  const until = toEpoch(updatedTo.value, true);
+  if (until !== undefined) parts.push(`until=${until}`);
+  return `/api/search?${parts.join("&")}`;
 }
 
 function setSearchMode(value: SearchMode): void {
@@ -644,13 +667,16 @@ async function runDeepSearch(): Promise<void> {
   }
   const request = ++deepSearchRequest;
   deepSearching.value = true;
+  deepLoadingMore.value = false;
   try {
-    const response = await fetch(`/api/search?q=${encodeURIComponent(query)}`);
+    const response = await fetch(buildDeepSearchUrl(query));
     if (!response.ok) throw new Error("深度检索失败");
     const result = parseSearchEnvelope(await response.json());
     if (request !== deepSearchRequest) return;
     deepTotal.value = result.total;
+    deepLoadedCount.value = result.results.length;
     deepIds.value = new Set(result.results.map(({ id }) => id));
+    deepOrder.value = new Map(result.results.map(({ id }, index) => [id, index]));
     deepSnippets.value = new Map(result.results.map(({ id, snippet }) => [id, snippet]));
     deepSearched.value = true;
     page.value = 1;
@@ -660,6 +686,48 @@ async function runDeepSearch(): Promise<void> {
     if (request === deepSearchRequest) deepSearching.value = false;
   }
 }
+
+async function loadMoreDeepSearch(): Promise<void> {
+  if (!hasMoreDeep.value || deepSearching.value || deepLoadingMore.value) return;
+  const query = keyword.value.trim();
+  if (!query) return;
+  const request = ++deepSearchRequest;
+  deepLoadingMore.value = true;
+  try {
+    const response = await fetch(buildDeepSearchUrl(query, deepLoadedCount.value));
+    if (!response.ok) throw new Error("加载更多失败");
+    const result = parseSearchEnvelope(await response.json());
+    if (request !== deepSearchRequest) return;
+    deepTotal.value = result.total;
+    if (!result.results.length) {
+      deepLoadedCount.value = result.total;
+      return;
+    }
+    const nextIds = new Set(deepIds.value);
+    const nextOrder = new Map(deepOrder.value);
+    const nextSnippets = new Map(deepSnippets.value);
+    let rank = nextOrder.size;
+    for (const item of result.results) {
+      nextIds.add(item.id);
+      if (!nextOrder.has(item.id)) nextOrder.set(item.id, rank++);
+      nextSnippets.set(item.id, item.snippet);
+    }
+    deepIds.value = nextIds;
+    deepOrder.value = nextOrder;
+    deepSnippets.value = nextSnippets;
+    deepLoadedCount.value += result.results.length;
+  } catch {
+    if (request === deepSearchRequest) showToast("加载更多失败", true);
+  } finally {
+    if (request === deepSearchRequest) deepLoadingMore.value = false;
+  }
+}
+
+watch([() => (isTool(tab.value) ? tab.value : ""), path, updatedFrom, updatedTo], () => {
+  if (searchMode.value === "deep" && deepSearched.value && keyword.value.trim()) {
+    void runDeepSearch();
+  }
+});
 
 function messageText(row: SessionView): string {
   return searchMode.value === "deep" && deepSearched.value ? deepSnippets.value.get(row.id) || row.first_msg || "(空)" : row.first_msg || "(空)";
@@ -1298,7 +1366,12 @@ onBeforeUnmount(() => {
           </tr>
         </tbody>
       </table>
-      <div class="foot">{{ footerText }}</div>
+      <div class="foot">
+        <span>{{ footerText }}</span>
+        <button v-if="hasMoreDeep" id="deepLoadMore" type="button" class="foot-more" :disabled="deepLoadingMore" @click="loadMoreDeepSearch">
+          {{ deepLoadingMore ? "加载中…" : "加载更多" }}
+        </button>
+      </div>
       <nav v-if="pages > 1" class="pager" aria-label="分页">
         <button type="button" class="f act" aria-label="上一页" :disabled="page === 1" @click="changePage(page - 1)">上一页</button>
         <span class="p" aria-live="polite">第 {{ page }} / {{ pages }} 页</span>
@@ -1815,7 +1888,10 @@ tr.pinned .pinbtn{color:var(--lime)}
 .menu-option:focus-visible{outline:2px solid var(--lime);outline-offset:-2px}
 .msg{cursor:pointer;color:var(--fog)}
 .p{color:var(--ash);font-size:12px;font-family:"Berkeley Mono",ui-monospace,Consolas,monospace;letter-spacing:-.013em}
-.foot{color:var(--ash);font-size:11px;padding:14px 16px}
+.foot{display:flex;align-items:center;gap:10px;color:var(--ash);font-size:11px;padding:14px 16px}
+.foot-more{background:transparent;border:1px solid var(--graphite);color:var(--mist);font:inherit;font-size:11px;padding:3px 10px;border-radius:6px;cursor:pointer;transition:border-color .15s,color .15s}
+.foot-more:hover:not(:disabled){border-color:color-mix(in srgb,var(--lime) 65%,var(--graphite));color:var(--lime)}
+.foot-more:disabled{opacity:.55;cursor:default}
 .pager{display:flex;align-items:center;justify-content:center;gap:8px;padding:0 16px 16px;color:var(--ash)}
 .pager button:disabled{opacity:.4;cursor:default}
 #tip{position:fixed;max-width:min(820px,calc(100vw - 24px));max-height:70vh;overflow:auto;

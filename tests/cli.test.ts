@@ -32,7 +32,7 @@ describe("CLI process seam", () => {
       : "cd -- /tmp/beta && codex resume codex-b -m gpt-fixture -c 'model_reasoning_effort=\"high\"'");
     expect(listed.stdout).not.toContain("pi-c");
 
-    const found = await command(["find", "fixture", "-n", "10"]);
+    const found = await command(["find", "fixture", "--sort", "time", "-n", "10"]);
     expect(found.exitCode).toBe(0);
     expect(found.stdout).toContain("共 3 个匹配 session");
     const lines = found.stdout.split("\n");
@@ -45,8 +45,8 @@ describe("CLI process seam", () => {
     const ids = (stdout: string) => stdout.split("\n").filter((line) => /^[★ ] \S/.test(line)).map((line) => line.split(" ")[1]);
     expect(ids(run(fixture.home, ["find", "fixture-user-claude", "fixture-child-output"]).stdout)).toEqual(["claude-a"]);
     expect(ids(run(fixture.home, ["find", "fixture", "--tool", "codex,pi", "--cwd", "/tmp/beta"]).stdout)).toEqual(["codex-b"]);
-    expect(ids(run(fixture.home, ["find", "fixture"], undefined, { CLAUDE_CODE_SESSION_ID: "pi-c" }).stdout)).toEqual(["codex-b", "claude-a"]);
-    expect(ids(run(fixture.home, ["find", "fixture", "--self"], undefined, { CLAUDE_CODE_SESSION_ID: "pi-c" }).stdout)).toEqual(["pi-c", "codex-b", "claude-a"]);
+    expect(ids(run(fixture.home, ["find", "fixture", "--sort", "time"], undefined, { CLAUDE_CODE_SESSION_ID: "pi-c" }).stdout)).toEqual(["codex-b", "claude-a"]);
+    expect(ids(run(fixture.home, ["find", "fixture", "--sort", "time", "--self"], undefined, { CLAUDE_CODE_SESSION_ID: "pi-c" }).stdout)).toEqual(["pi-c", "codex-b", "claude-a"]);
     const json = JSON.parse(run(fixture.home, ["find", "fixture-child-output", "--json"]).stdout);
     expect(json).toMatchObject({ total: 1, results: [{ id: "claude-a", resume_command: expect.any(String), match: { tier: 3, threads: [{ thread: "sub1" }] } }], coverage: { orphan_files: 0 } });
 
@@ -122,8 +122,8 @@ describe("CLI process seam", () => {
   test("preserves marks, archive hiding, help, snapshot, and failures", async () => {
     const help = await command(["--help"]); expect(help.stdout).toContain("sessions show <id-prefix> [--json]");
     const version = await command(["--version"]); expect(version.stdout.trim()).toBe(`sessions ${packageJson.version}`);
-    const missing = await command(["find", "fixture"], "/missing");
-    expect(missing.exitCode).toBe(1); expect(missing.stderr).toContain("需要 ripgrep (rg)");
+    const noRg = await command(["find", "fixture"], "/missing");
+    expect(noRg.exitCode).toBe(0); expect(noRg.stdout).toContain("共 3 个匹配 session");
     const invalid = await command(["unknown"]); expect(invalid.exitCode).toBe(1); expect(invalid.stderr).toContain("Usage:");
 
     const fixture = fixtureHome(); cleanups.push(fixture.cleanup);

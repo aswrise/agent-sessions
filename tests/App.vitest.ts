@@ -224,6 +224,63 @@ describe("dashboard", () => {
     wrapper.unmount();
   });
 
+  test("preserves backend relevance order in deep search until a column sort is chosen", async () => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("/api/sessions"))
+        return response({ generatedAt: new Date(0).toISOString(), home: "/home/fixture", sessions: [makeRow(10), makeRow(90)] });
+      return response({
+        total: 2,
+        results: [
+          { ...makeRow(10), snippet: "older but more relevant", match: { tier: 1, counts: { user: 3, assistant: 0, thinking: 0, tool_call: 0, tool_output: 0, meta: 0 }, threads: [], best: [] } },
+          { ...makeRow(90), snippet: "newer but less relevant", match: { tier: 3, counts: { user: 0, assistant: 0, thinking: 0, tool_call: 0, tool_output: 1, meta: 0 }, threads: [], best: [] } },
+        ],
+        coverage: {},
+      });
+    });
+    const wrapper = mount(App, { attachTo: document.body });
+    await flushPromises();
+    await wrapper.get("#searchModeDeep").trigger("click");
+    await wrapper.get<HTMLInputElement>("#q").setValue("starrocks");
+    await wrapper.get<HTMLInputElement>("#q").trigger("keydown", { key: "Enter" });
+    await flushPromises();
+    expect(wrapper.findAll("tbody .name-text").map((n) => n.text())).toEqual(["Session 10", "Session 90"]);
+    expect(wrapper.find("#deepLoadMore").exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  test("shows Load More only when deep search has remaining results, appends via offset, and passes active tool filter", async () => {
+    const matchStub = { tier: 1 as const, counts: { user: 1, assistant: 0, thinking: 0, tool_call: 0, tool_output: 0, meta: 0 }, threads: [], best: [] };
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("/api/sessions"))
+        return response({ generatedAt: new Date(0).toISOString(), home: "/home/fixture", sessions: [makeRow(10), makeRow(20), makeRow(30)] });
+      if (url.includes("offset=1"))
+        return response({ total: 2, results: [{ ...makeRow(20), snippet: "second batch", match: matchStub }], coverage: {} });
+      return response({ total: 2, results: [{ ...makeRow(10), snippet: "first batch", match: matchStub }], coverage: {} });
+    });
+    const wrapper = mount(App, { attachTo: document.body });
+    await flushPromises();
+    await wrapper.get("#searchModeDeep").trigger("click");
+    await wrapper.get<HTMLInputElement>("#q").setValue("datamax");
+    await wrapper.get<HTMLInputElement>("#q").trigger("keydown", { key: "Enter" });
+    await flushPromises();
+
+    expect(wrapper.findAll("tbody .name-text").map((n) => n.text())).toEqual(["Session 10"]);
+    expect(wrapper.find("#deepLoadMore").exists()).toBe(true);
+
+    await wrapper.get("#deepLoadMore").trigger("click");
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledWith("/api/search?q=datamax&offset=1");
+    expect(wrapper.findAll("tbody .name-text").map((n) => n.text())).toEqual(["Session 10", "Session 20"]);
+    expect(wrapper.find("#deepLoadMore").exists()).toBe(false);
+
+    await wrapper.findAll(".tabs button").find((b) => b.text().startsWith("codex"))!.trigger("click");
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledWith("/api/search?q=datamax&tool=codex");
+    wrapper.unmount();
+  });
+
   test("ignores a stale deep-search response after the query changes", async () => {
     let finishSearch!: (value: Response) => void;
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
@@ -678,6 +735,51 @@ describe("dashboard", () => {
     await flushPromises();
     expect(row.find("input[aria-label='备注']").exists()).toBe(false);
     expect(fetchMock).toHaveBeenCalledWith("/star", expect.objectContaining({ body: expect.stringContaining('"note":"中文备注"') }));
+
+    // Also verify compositionstart -> blur (no compositionend) resets IME state on next edit (fix 18a445b)
+    await row.get(".note-slot").trigger("click");
+    const note2 = row.get<HTMLInputElement>("input[aria-label='备注']");
+    dispatchComp(note2.element, "compositionstart", 1200);
+    await note2.trigger("blur");
+    await flushPromises();
+    expect(row.find("input[aria-label='备注']").exists()).toBe(false);
+
+    // Randomized multi-round IME sequence property: composing Enter/Escape never submits, normal Enter always commits cleanly
+    let clock = 1300;
+    for (let round = 0; round < 6; round++) {
+      const nextNote = `轮次备注-${round}`;
+      await row.get(".note-slot").trigger("click");
+      const input = row.get<HTMLInputElement>("input[aria-label='备注']");
+      await input.setValue(nextNote);
+      const beforeStarCalls = fetchMock.mock.calls.filter(([url]) => url === "/star").length;
+
+      if (round % 2 === 0) {
+        dispatchComp(input.element, "compositionstart", clock += 50);
+        dispatchKey(input.element, "Enter", { timeStamp: clock += 5 });
+        dispatchKey(input.element, "Escape", { timeStamp: clock += 5 });
+        dispatchComp(input.element, "compositionend", clock += 5);
+        dispatchKey(input.element, "Enter", { timeStamp: clock += 10 }); // <30ms WebKit Enter
+      } else {
+        dispatchKey(input.element, "Enter", { isComposing: true, timeStamp: clock += 50 });
+        dispatchKey(input.element, "Enter", { keyCode: 229, timeStamp: clock += 5 });
+      }
+      await flushPromises();
+      expect(row.find("input[aria-label='备注']").exists()).toBe(true);
+      expect(fetchMock.mock.calls.filter(([url]) => url === "/star").length).toBe(beforeStarCalls);
+
+      if (round % 3 === 1) {
+        // Cancel mid-composition via blur and verify next round is never stuck
+        dispatchComp(input.element, "compositionstart", clock += 50);
+        await input.trigger("blur");
+        await flushPromises();
+        expect(row.find("input[aria-label='备注']").exists()).toBe(false);
+      } else {
+        dispatchKey(input.element, "Enter", { timeStamp: clock += 100 });
+        await flushPromises();
+        expect(row.find("input[aria-label='备注']").exists()).toBe(false);
+        expect(fetchMock.mock.calls.filter(([url]) => url === "/star").length).toBe(beforeStarCalls + 1);
+      }
+    }
 
     // Also verify name inline edit ignores isComposing Enter
     await row.get(".nm").trigger("click");

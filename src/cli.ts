@@ -14,10 +14,11 @@ Usage:
   sessions                         print the active-session snapshot
   sessions list [-n 20] [claude|codex|pi|agy] [--json]
   sessions find <term>... [--since 7d|24h|2026-11-01] [--until ...] [--tool claude,codex,pi,agy]
-                [--cwd <path>] [--self] [-n 20] [--json]
+                [--cwd <path>] [--sort relevance|time] [--self] [-n 20] [--json]
   sessions show <id-prefix> [--json]
   sessions show <id-prefix> <term>... [-C 2] [--chars 300] [-n 8] [--json]
   sessions show <id-prefix> --at [<thread>:]<n>[-<m>] [-C 0] [--chars 300] [--json]
+  sessions index [--status | --rebuild | --optimize] [--json]
   sessions star <id-prefix> [note]
   sessions unstar <id-prefix>
   sessions stars
@@ -26,12 +27,14 @@ Usage:
 
 find:  every term must occur in the Session (meta fields, tool calls and output,
        child threads included); case-insensitive literal substrings. Results
-       rank ★ (title, note, first message or user text hit) first, then
-       assistant-only, then the rest. The calling Session
-       (CLAUDE_CODE_SESSION_ID or ANTIGRAVITY_CONVERSATION_ID) is left out unless --self.
-       A bare --since/--until date is a local day; --until includes that day.
+       rank by BM25F relevance + tier + recency by default (--sort time for
+       time-within-tier order), with ★ for title/note/first-message/user hits.
+       The calling Session (CLAUDE_CODE_SESSION_ID or ANTIGRAVITY_CONVERSATION_ID)
+       is left out unless --self. A bare --since/--until date is a local day;
+       --until includes that day.
 show:  with terms, prints only windows around hits; --at reads a range by
        ordinal, in a child thread with <thread>:. --chars 0 keeps text whole.
+index: inspect, rebuild, or optimize the local SQLite FTS5 search index.
 -v     print every source diagnostic to stderr (default: errors only)
 -h, --help anywhere prints this help
 `;
@@ -115,7 +118,12 @@ function hitLabel(hit: SearchHit): string {
 }
 
 function coverageLine(coverage: SearchCoverage): string {
-  return `扫描 ${coverage.scanned_files} 个文件，候选 ${coverage.candidate_files}，未归类 ${coverage.unclassified_files}，部分 ${coverage.partial_files}，仅注入 ${coverage.injected_only_files}，不可读 ${coverage.unreadable_files}，孤儿 ${coverage.orphan_files}`;
+  const evicted = coverage.evicted_tool_out_files ? `，裁剪工具输出 ${coverage.evicted_tool_out_files}` : "";
+  return `索引 ${coverage.indexed_files} 个文件，命中 ${coverage.matched_files}，不可读 ${coverage.unreadable_files}，孤儿 ${coverage.orphan_files}${evicted}`;
+}
+
+function formatMB(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 /** Shown paths per coverage list; the --json output carries all of them. */
@@ -182,75 +190,110 @@ export async function main(argv = process.argv.slice(2), options: { html?: strin
     const verbose = flag(args, "-v") || flag(args, "--verbose");
     const json = flag(args, "--json"), command = args.shift();
     const n = integer(args, "-n"), catalog = new SessionCatalog({ home: home() });
-    if (command === "list") {
-      const rawTool = args[0]; if (rawTool && !isTool(rawTool)) throw new Error(`未知工具: ${rawTool}`);
-      const tool: Tool | undefined = rawTool && isTool(rawTool) ? rawTool : undefined;
-      const rows = (await catalog.list({ fresh: true, ...(tool ? { tool } : {}) })).filter((row) => !row.archived).slice(0, n ?? 20);
-      reportSources(catalog, verbose);
-      if (json) console.log(JSON.stringify({ sessions: rows.map((row) => withResumeCommand(row)), diagnostics: catalog.sourceDiagnostics() }, null, 2));
-      else rows.forEach((row) => printEntry(row));
-      return 0;
-    }
-    if (command === "find") {
-      const since = epoch(args, "--since"), until = epoch(args, "--until"), cwd = option(args, "--cwd"), tools = option(args, "--tool");
-      const self = flag(args, "--self"), caller = process.env.CLAUDE_CODE_SESSION_ID || process.env.ANTIGRAVITY_CONVERSATION_ID;
-      const parsedTools = tools?.split(",").map((tool) => { if (!isTool(tool)) throw new Error(`未知工具: ${tool}`); return tool; });
-      if (!args.length) throw new Error("find 需要至少一个词");
-      const query: SessionQuery = { terms: args, ...(since === undefined ? {} : { since }), ...(until === undefined ? {} : { until }),
-        ...(parsedTools ? { tools: parsedTools } : {}), ...(cwd ? { cwd: resolve(cwd) } : {}), ...(caller && !self ? { exclude: [caller] } : {}) };
-      const { total, results, coverage } = await catalog.find(query, n);
-      reportSources(catalog, verbose);
-      if (json) { console.log(JSON.stringify({ total, results: results.map((row) => withResumeCommand(row)), coverage }, null, 2)); return 0; }
-      if (!results.length) console.log(`没有匹配的 session（${coverageLine(coverage)}）`);
-      else {
-        console.log(`共 ${total} 个匹配 session，显示 ${results.length} 个（${coverageLine(coverage)}）`);
-        results.forEach(printMatch);
-      }
-      for (const orphan of coverage.orphans.slice(0, LISTED)) console.log(`孤儿 ${orphan.hits} 处 ${line(orphan.label, 40)}  ${orphan.path}`);
-      for (const path of coverage.unreadable.slice(0, LISTED)) console.log(`不可读 ${path}`);
-      return 0;
-    }
-    if (command === "show") {
-      const context = integer(args, "-C", 0), chars = integer(args, "--chars", 0), at = option(args, "--at");
-      const shape = { ...(context === undefined ? {} : { context }), ...(chars === undefined ? {} : { chars }) };
-      const target = args.shift();
-      if (!target) throw new Error("show 需要 id 前缀");
-      const row = await catalog.resolve(target);
-      if (at || args.length) {
-        const spec: ExcerptSpec = at ? { at: atSpec(at), ...shape } : { around: args, ...shape, ...(n === undefined ? {} : { windows: n }) };
-        const excerpt = await catalog.excerpt(row.id, spec);
+    try {
+      if (command === "list") {
+        const rawTool = args[0]; if (rawTool && !isTool(rawTool)) throw new Error(`未知工具: ${rawTool}`);
+        const tool: Tool | undefined = rawTool && isTool(rawTool) ? rawTool : undefined;
+        const rows = (await catalog.list({ fresh: true, ...(tool ? { tool } : {}) })).filter((row) => !row.archived).slice(0, n ?? 20);
         reportSources(catalog, verbose);
-        if (json) console.log(JSON.stringify(withResumeCommand(excerpt), null, 2));
-        else printExcerpt(excerpt);
+        if (json) console.log(JSON.stringify({ sessions: rows.map((row) => withResumeCommand(row)), diagnostics: catalog.sourceDiagnostics() }, null, 2));
+        else rows.forEach((row) => printEntry(row));
         return 0;
       }
-      const transcript = await catalog.detail(row.id);
-      reportSources(catalog, verbose);
-      if (json) console.log(JSON.stringify(withResumeCommand(transcript), null, 2));
-      else {
-        printEntry(transcript);
-        transcript.messages.forEach((message) => console.log(`[${message.role}] ${message.text}\n`));
+      if (command === "find") {
+        const since = epoch(args, "--since"), until = epoch(args, "--until"), cwd = option(args, "--cwd"), tools = option(args, "--tool");
+        const rawSort = option(args, "--sort");
+        if (rawSort !== undefined && rawSort !== "relevance" && rawSort !== "time") throw new Error(`未知排序方式: ${rawSort}（仅支持 relevance 或 time）`);
+        const sort = rawSort as "relevance" | "time" | undefined;
+        const self = flag(args, "--self"), caller = process.env.CLAUDE_CODE_SESSION_ID || process.env.ANTIGRAVITY_CONVERSATION_ID;
+        const parsedTools = tools?.split(",").map((tool) => { if (!isTool(tool)) throw new Error(`未知工具: ${tool}`); return tool; });
+        if (!args.length) throw new Error("find 需要至少一个词");
+        const query: SessionQuery = { terms: args, ...(since === undefined ? {} : { since }), ...(until === undefined ? {} : { until }),
+          ...(parsedTools ? { tools: parsedTools } : {}), ...(cwd ? { cwd: resolve(cwd) } : {}), ...(sort ? { sort } : {}),
+          ...(caller && !self ? { exclude: [caller] } : {}) };
+        const { total, results, coverage } = await catalog.find(query, n);
+        reportSources(catalog, verbose);
+        if (json) { console.log(JSON.stringify({ total, results: results.map((row) => withResumeCommand(row)), coverage }, null, 2)); return 0; }
+        if (!results.length) console.log(`没有匹配的 session（${coverageLine(coverage)}）`);
+        else {
+          console.log(`共 ${total} 个匹配 session，显示 ${results.length} 个（${coverageLine(coverage)}）`);
+          results.forEach(printMatch);
+        }
+        for (const orphan of coverage.orphans.slice(0, LISTED)) console.log(`孤儿 ${orphan.hits} 处 ${line(orphan.label, 40)}  ${orphan.path}`);
+        for (const path of coverage.unreadable.slice(0, LISTED)) console.log(`不可读 ${path}`);
+        return 0;
       }
-      return 0;
+      if (command === "index") {
+        const rebuild = flag(args, "--rebuild");
+        const optimize = flag(args, "--optimize");
+        flag(args, "--status");
+        if (rebuild) {
+          const started = performance.now();
+          const st = await catalog.rebuildIndex();
+          const elapsedMs = Math.round(performance.now() - started);
+          if (json) console.log(JSON.stringify({ ...st, elapsed_ms: elapsedMs }, null, 2));
+          else console.log(`重建完成（${elapsedMs}ms）：${formatMB(st.size_bytes + st.wal_bytes)} / ${formatMB(st.budget_bytes)}，live ${st.live_sessions} + archive ${st.archive_sessions} 会话，${st.indexed_files} 文件（不可读 ${st.unreadable_files}，裁剪工具输出 ${st.evicted_tool_out_files}）`);
+          return 0;
+        }
+        if (optimize) {
+          const { beforeBytes, afterBytes } = await catalog.optimizeIndex();
+          if (json) console.log(JSON.stringify({ before_bytes: beforeBytes, after_bytes: afterBytes }, null, 2));
+          else console.log(`压缩完成：${formatMB(beforeBytes)} → ${formatMB(afterBytes)}`);
+          return 0;
+        }
+        const st = await catalog.indexStatus();
+        if (json) console.log(JSON.stringify(st, null, 2));
+        else {
+          console.log(`路径: ${st.db_path}`);
+          console.log(`体积: ${formatMB(st.size_bytes + st.wal_bytes)} / ${formatMB(st.budget_bytes)}（DB ${formatMB(st.size_bytes)} + WAL ${formatMB(st.wal_bytes)}）`);
+          console.log(`会话: live ${st.live_sessions} + archive ${st.archive_sessions}，索引文件 ${st.indexed_files}（不可读 ${st.unreadable_files}，裁剪工具输出 ${st.evicted_tool_out_files}）`);
+        }
+        return 0;
+      }
+      if (command === "show") {
+        const context = integer(args, "-C", 0), chars = integer(args, "--chars", 0), at = option(args, "--at");
+        const shape = { ...(context === undefined ? {} : { context }), ...(chars === undefined ? {} : { chars }) };
+        const target = args.shift();
+        if (!target) throw new Error("show 需要 id 前缀");
+        const row = await catalog.resolve(target);
+        if (at || args.length) {
+          const spec: ExcerptSpec = at ? { at: atSpec(at), ...shape } : { around: args, ...shape, ...(n === undefined ? {} : { windows: n }) };
+          const excerpt = await catalog.excerpt(row.id, spec);
+          reportSources(catalog, verbose);
+          if (json) console.log(JSON.stringify(withResumeCommand(excerpt), null, 2));
+          else printExcerpt(excerpt);
+          return 0;
+        }
+        const transcript = await catalog.detail(row.id);
+        reportSources(catalog, verbose);
+        if (json) console.log(JSON.stringify(withResumeCommand(transcript), null, 2));
+        else {
+          printEntry(transcript);
+          transcript.messages.forEach((message) => console.log(`[${message.role}] ${message.text}\n`));
+        }
+        return 0;
+      }
+      if (command === "star" && args.length) {
+        const row = await catalog.resolve(args[0]!); const note = args.slice(1).join(" ");
+        await catalog.updateMark(row.id, { star: true, ...(note ? { note } : {}) });
+        console.log(`★ ${row.id}${note ? `  (${note})` : ""}`); return 0;
+      }
+      if (command === "unstar" && args.length) { console.log(`已取消 ${await catalog.unstar(args[0]!)}`); return 0; }
+      if (command === "stars") {
+        const stars = await catalog.listStars();
+        if (!stars.length) console.log("还没有标记任何 session（sessions star <id前缀> [备注]）");
+        else stars.forEach((star) => console.log(`★ ${star.id}  [${star.added}]  ${star.note}`));
+        return 0;
+      }
+      if (command === "dash") {
+        if (args.includes("--stop")) console.log(await stopDashboard() ? "dashboard 已停止" : "dashboard 未运行");
+        else console.log((await startDashboard({ open: !args.includes("--no-open") })).url);
+        return 0;
+      }
+      console.error(HELP); return 1;
+    } finally {
+      catalog.close();
     }
-    if (command === "star" && args.length) {
-      const row = await catalog.resolve(args[0]!); const note = args.slice(1).join(" ");
-      await catalog.updateMark(row.id, { star: true, ...(note ? { note } : {}) });
-      console.log(`★ ${row.id}${note ? `  (${note})` : ""}`); return 0;
-    }
-    if (command === "unstar" && args.length) { console.log(`已取消 ${await catalog.unstar(args[0]!)}`); return 0; }
-    if (command === "stars") {
-      const stars = await catalog.listStars();
-      if (!stars.length) console.log("还没有标记任何 session（sessions star <id前缀> [备注]）");
-      else stars.forEach((star) => console.log(`★ ${star.id}  [${star.added}]  ${star.note}`));
-      return 0;
-    }
-    if (command === "dash") {
-      if (args.includes("--stop")) console.log(await stopDashboard() ? "dashboard 已停止" : "dashboard 未运行");
-      else console.log((await startDashboard({ open: !args.includes("--no-open") })).url);
-      return 0;
-    }
-    console.error(HELP); return 1;
   } catch (error) {
     console.error(error instanceof CatalogError || error instanceof Error ? error.message : "操作失败");
     return 1;

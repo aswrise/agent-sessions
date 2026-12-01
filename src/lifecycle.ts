@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, renameSync } from "node:fs";
-import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { SessionCatalog } from "./catalog.ts";
+import { homeDirectory } from "./paths.ts";
 import { startServer } from "./server.ts";
 
 export type DashboardState = { pid: number; port: number; nonce: string };
@@ -13,7 +13,11 @@ type StartOptions = {
   env?: Record<string, string | undefined>;
 };
 
-export function platformStateDirectory(env = process.env, platform: NodeJS.Platform = process.platform, home = homedir()): string {
+export function platformStateDirectory(
+  env = process.env,
+  platform: NodeJS.Platform = process.platform,
+  home = (env.HOME || env.USERPROFILE || env.SNAP_REAL_HOME) ? homeDirectory(env) : homeDirectory(),
+): string {
   if (platform === "win32") return join(env.LOCALAPPDATA || join(home, "AppData", "Local"), "agent-sessions");
   if (platform === "darwin") return join(home, "Library", "Application Support", "agent-sessions");
   return join(env.XDG_STATE_HOME || env.XDG_DATA_HOME || join(home, ".local", "state"), "agent-sessions");
@@ -123,6 +127,7 @@ export async function serveResident(options: { port: number; nonce: string; stat
   writeState(options.stateFile, state);
   const shutdown = () => {
     server.stop(true);
+    catalog.close();
     const current = readState(options.stateFile);
     if (current?.pid === process.pid && current.nonce === options.nonce) rmSync(options.stateFile, { force: true });
     process.exit(0);

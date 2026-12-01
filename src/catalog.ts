@@ -10,7 +10,6 @@ import {
   openSync,
   readFileSync,
   readSync,
-  realpathSync,
   renameSync,
   readdirSync,
   rmSync,
@@ -28,7 +27,20 @@ import { homeDirectory, readText, userDataDirectory } from "./paths.ts";
 import { archiveAction } from "./resume.ts";
 import { readSources, realContained, realPath, withRealpathMemo, type ArchiveSource } from "./sources.ts";
 import { sourceCopy } from "./sourceCopy.ts";
-import { clip, matchedTerms, mergeWindows, metaHits, parseTerms, rgPatterns, summarize, tally, verdicts, type Tally, type Term } from "./search.ts";
+import { clip, matchedTerms, mergeWindows, metaHits, parseTerms, summarize, tally, type Tally, type Term } from "./search.ts";
+import {
+  buildMetaFtsInput,
+  SearchIndex,
+  type FileTokenPayload,
+  type IndexedFileInput,
+  type IndexStatus,
+  type MetaFtsInput,
+  type ScopeSyncPayload,
+  type StoredFileRow,
+  type StoredSession,
+  type UnreadableDirRow,
+} from "./searchIndex.ts";
+import { tokenizeText } from "./tokenizer.ts";
 
 const MIN_SIZE = 2048;
 const MAX_HEAD_LINES = 400;
@@ -36,9 +48,8 @@ const TAIL_CHUNK = 65_536;
 const TAIL_LIMIT = 4_194_304;
 const INDEX_TTL_MS = 30_000;
 const HEAD_PREFETCH = 32_768;
-const PREFETCH_BATCH = 512;
 const PREFETCH_CONCURRENCY = 32;
-const WORKER_THRESHOLD = 256;
+const WORKER_THRESHOLD = 64;
 const WORKER_JOB_SIZE = 32;
 
 const TAIL_NEEDLES: Record<Tool, Buffer[]> = {
@@ -48,11 +59,9 @@ const TAIL_NEEDLES: Record<Tool, Buffer[]> = {
   agy: [Buffer.from('"model":"')],
 };
 
-let cacheVersion: string | undefined;
-/** Hashes this module in development and the whole bundle in a compiled binary, so any parser change drops persisted metadata. */
-function metadataCacheVersion(): string {
-  try { return cacheVersion ??= Bun.hash(readFileSync(import.meta.path)).toString(36); }
-  catch { return cacheVersion ??= crypto.randomUUID(); }
+const INDEX_CODE_VERSION = "v2-fts5-dual";
+function indexCodeVersion(): string {
+  return INDEX_CODE_VERSION;
 }
 
 type Prefetched = { head: Buffer; tail: Buffer; size: number };
@@ -99,8 +108,7 @@ type Metadata = {
 type ParsedMetadata = Omit<Metadata, "model" | "thinking_level"> & { model?: string; thinking_level?: string };
 type Binding = { adapter: Adapter; source?: ArchiveSource; rootId: string };
 type DiscoveredFile = Binding & { path: string; stat: Stats };
-type Located = DiscoveredFile & { originalId: string; history?: true };
-type MetadataEntry = { file: DiscoveredFile; key: string; signature: string };
+type Located = { adapter: Adapter; source?: ArchiveSource; rootId: string; path: string; originalId: string; history?: true };
 type Mark = {
   starred?: boolean;
   note?: string;
@@ -117,8 +125,6 @@ type ChildFile =
   | { kind: "tool_result_file"; path: string; thread: string; parentOriginalId: string };
 type ChildEntry = ChildFile & { adapter: Adapter; mtime: number };
 type Unreadable = { path: string; reason: string };
-/** `unreadable` are files whose owner cannot be told because they cannot be read. */
-type ChildIndex = { children: Map<string, ChildEntry[]>; orphans: ChildEntry[]; unreadable: (Unreadable & { tool: Tool })[] };
 type Children = { files: ChildFile[]; unreadable: Unreadable[] };
 
 export interface CatalogOptions {
@@ -126,12 +132,14 @@ export interface CatalogOptions {
   dataDirectory?: string;
   environment?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
-  rgPath?: string | null;
   codexPath?: string | null;
   agyLsAddress?: string | null;
   agyCsrfToken?: string | null;
   now?: () => Date;
   sourcesFile?: string;
+  /** Optional storage guardrail overrides (primarily for testing). */
+  softLimitBytes?: number;
+  hardLimitBytes?: number;
 }
 
 export interface SessionQuery {
@@ -144,6 +152,10 @@ export interface SessionQuery {
   /** Absolute path; a Session passes when its cwd is this path or below it. */
   cwd?: string;
   exclude?: string[];
+  /** Default "relevance" (BM25F + tier + recency); "time" ranks by (tier, mtime DESC). */
+  sort?: "relevance" | "time";
+  /** Number of top ranked candidates to skip (for incremental pagination). */
+  offset?: number;
 }
 
 export type ExcerptSpec =
@@ -152,61 +164,8 @@ export type ExcerptSpec =
 export type ExcerptWindow = { thread: string; label: string; from: number; to: number; hits: number[]; events: SessionEvent[] };
 export type Excerpt = Session & { threads: { thread: string; label: string; events: number; hits: number[] }[]; windows: ExcerptWindow[]; omitted_windows: number };
 
-type ScanThread = { paths: string[]; child?: ChildEntry | undefined; load: () => RawEvent[] };
-/** `tally` is absent when the thread could not be read. */
-type ReadThread = { files: string[]; child?: ChildEntry | undefined; tally?: Tally };
-type Owner =
-  | { kind: "row"; row: Session; meta: ReturnType<typeof metaHits>; main: string[]; children: ChildEntry[] }
-  | { kind: "orphan"; child: ChildEntry };
-
-const RG_BATCH = 128;
-const RG_CONCURRENCY = 8;
 /** Context events around a hit are clipped harder than the hit itself; they only orient the reader. */
 const CONTEXT_CHARS = 120;
-
-/**
- * One `rg -l` per term and batch, at most RG_CONCURRENCY at a time. Returns the matching paths per term
- * and the paths ripgrep could not read; any other ripgrep failure fails the search.
- */
-async function grepTerms(rg: string, terms: Term[], all: string[]): Promise<{ found: Set<string>[]; unreadable: Set<string> }> {
-  const found = terms.map(() => new Set<string>()), unreadable = new Set<string>();
-  // rg -z decompresses through the zstd program and silently skips .zst files when it is missing.
-  const inProcess = Bun.which("zstd") ? [] : all.filter((path) => path.endsWith(".zst"));
-  const paths = inProcess.length ? all.filter((path) => !path.endsWith(".zst")) : all;
-  for (const path of inProcess) {
-    let lower: string;
-    try { lower = readSession(path).toString("utf8").toLowerCase(); }
-    catch { unreadable.add(path); continue; }
-    terms.forEach((term, index) => { if (rgPatterns(term).some((pattern) => lower.includes(pattern.toLowerCase()))) found[index]!.add(path); });
-  }
-  const jobs = terms.flatMap((term, index) => Array.from({ length: Math.ceil(paths.length / RG_BATCH) },
-    (_, batch) => ({ index, patterns: rgPatterns(term), paths: paths.slice(batch * RG_BATCH, (batch + 1) * RG_BATCH) })));
-  let next = 0;
-  await Promise.all(Array.from({ length: Math.min(RG_CONCURRENCY, jobs.length) }, async () => {
-    while (next < jobs.length) {
-      const job = jobs[next++]!;
-      if (!job.patterns.length) continue;
-      const child = Bun.spawn([rg, "-i", "-F", "-l", "-z", "--null", "--no-ignore", "--hidden",
-        ...job.patterns.flatMap((pattern) => ["-e", pattern]), "--", ...job.paths], { stdout: "pipe", stderr: "pipe" });
-      const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-      for (const path of stdout.split("\0")) if (path) found[job.index]!.add(path);
-      if (exitCode < 2) continue;
-      // ripgrep reports a file it cannot open as "rg: <path>: <reason>" and keeps searching the rest.
-      // A multi-line reason (zstd's report) continues the previous entry.
-      let reported = false;
-      for (const line of stderr.split("\n").filter(Boolean)) {
-        const path = job.paths.find((candidate) => line.startsWith(`rg: ${candidate}: `));
-        if (!path && !(reported && /^(-{3,}|zstd:)/.test(line))) throw new CatalogError("search_failed", stderr.trim());
-        reported = true;
-        if (!path || found[job.index]!.has(path)) continue;
-        // With -l ripgrep closes a matched .zst's decompressor and may report its broken pipe instead of the path.
-        if (path.endsWith(".zst")) found[job.index]!.add(path);
-        else unreadable.add(path);
-      }
-    }
-  }));
-  return { found, unreadable };
-}
 
 /** Reads a Session file; an I/O failure becomes CatalogError("unreadable") so search can count the file instead of failing. */
 function readSession(path: string): Buffer {
@@ -288,22 +247,22 @@ function historyBase(payload: Json | undefined): { history_base?: string } {
   return isRecord(base) && typeof base.thread_id === "string" && base.thread_id ? { history_base: base.thread_id } : {};
 }
 
-// for...of closes readHeadLines' file through return(); a bare .next() would leave it open.
 function headLine(path: string): string {
-  for (const line of readHeadLines(path, 1)) return line;
-  return "";
+  return withHeadLines(path, 1, (lines) => lines.next() ?? "");
 }
 
 function headCwd(path: string): string {
-  for (const line of readHeadLines(path, 20)) {
-    const record = parseRecord(line), cwd = stringValue(record?.cwd) || (isRecord(record?.payload) ? stringValue(record.payload.cwd) : "");
-    if (cwd) return cwd;
-  }
-  return "";
+  return withHeadLines(path, 20, (lines) => {
+    for (const line of lines) {
+      const record = parseRecord(line), cwd = stringValue(record?.cwd) || (isRecord(record?.payload) ? stringValue(record.payload.cwd) : "");
+      if (cwd) return cwd;
+    }
+    return "";
+  });
 }
 
 export class CatalogError extends Error {
-  constructor(public code: "not_found" | "ambiguous" | "invalid" | "missing_rg" | "search_failed" | "unreadable", message: string) {
+  constructor(public code: "not_found" | "ambiguous" | "invalid" | "unreadable", message: string) {
     super(message);
     this.name = "CatalogError";
   }
@@ -316,19 +275,24 @@ interface Adapter {
   readonly discoveredCount: number;
   discover(): string[];
   parse(path: string): ParsedMetadata | null;
-  parseJob(paths: string[]): ArchiveParseJob;
+  indexJob(items: IndexFileItem[], toolOutTokenCap: number): IndexBatchJob;
   metadataSignature(path: string): string;
+  upstreamSignature(): string;
+  /** Lightweight in-memory metadata refresh when only upstream DB/annotations changed (zero JSONL I/O). Return null if reclassified as subagent. */
+  upstreamUpdate?(path: string, prev: StoredSession): Partial<Metadata> | null;
   loadNames(paths: string[]): Map<string, string>;
   /** One JSONL record to 0..n events. Pure; the only place that knows each tool's wire format. */
   project(record: Json): Projected[];
   /** A main thread file's ordered events; Codex joins history_base segments oldest first. */
   events(id: string, path?: string): RawEvent[];
+  /** Events from a single main file without splicing Codex history_base segments (used for per-file FTS indexing). */
+  singleFileEvents(path: string): RawEvent[];
   /** Older files a main thread file continues from (Codex history_base), newest first. */
   history(path: string): string[];
   /** A child thread file's ordered events, without main-file filters. */
   childEvents(file: ChildFile): RawEvent[];
   /** Child thread files under this root with their direct parent's original id; not subject to MIN_SIZE. */
-  children(): Promise<Children>;
+  children(knownFiles?: Map<string, StoredFileRow>): Promise<Children>;
   /** Display label of a child; may read a sidecar file, so callers ask only for children they show. */
   label(file: ChildFile): string;
   rename(id: string, name: string, path?: string): Promise<void>;
@@ -438,49 +402,79 @@ function readLines(path: string, strict = false): string[] {
   }
 }
 
-function* readHeadLines(path: string, limit: number): Generator<string> {
-  if (path.endsWith(".zst")) return yield* readLines(path).slice(0, limit);
-  let fd: number | undefined;
-  const ahead = prefetched?.get(path);
-  try {
-    let pending = Buffer.alloc(0), lines = 0, capacity = 8192, position = 0;
-    while (lines < limit) {
-      let chunk = ahead?.head ?? Buffer.alloc(0), length = 0;
-      if (ahead && position === 0) length = chunk.length;
-      else if (!ahead || position < ahead.size) {
-        fd ??= openSync(path, "r");
-        chunk = Buffer.allocUnsafe(capacity);
-        length = readSync(fd, chunk, 0, capacity, position);
+type HeadLines = Iterable<string> & { next(): string | undefined };
+
+function withHeadLines<T>(path: string, limit: number, fn: (lines: HeadLines) => T): T {
+  const gen = (function* (): Generator<string> {
+    if (path.endsWith(".zst")) return yield* readLines(path).slice(0, limit);
+    let fd: number | undefined;
+    const ahead = prefetched?.get(path);
+    try {
+      let pending = Buffer.alloc(0), lines = 0, capacity = 8192, position = 0;
+      while (lines < limit) {
+        let chunk = ahead?.head ?? Buffer.alloc(0), length = 0;
+        if (ahead && position === 0) length = chunk.length;
+        else if (!ahead || position < ahead.size) {
+          fd ??= openSync(path, "r");
+          chunk = Buffer.allocUnsafe(capacity);
+          length = readSync(fd, chunk, 0, capacity, position);
+        }
+        position += length;
+        if (!length) {
+          if (pending.length) yield pending.toString("utf8").replace(/\r$/, "");
+          break;
+        }
+        const data = pending.length ? Buffer.concat([pending, chunk.subarray(0, length)]) : chunk.subarray(0, length);
+        capacity = Math.min(capacity * 2, 262_144);
+        // 整块解码到最后一个换行；块尾那半行留成 Buffer 等下一轮补齐，避免在 UTF-8 字符中间截断。
+        const split = data.lastIndexOf(10);
+        if (split < 0) {
+          pending = Buffer.from(data);
+          continue;
+        }
+        const text = data.toString("utf8", 0, split);
+        pending = Buffer.from(data.subarray(split + 1));
+        for (let start = 0; lines < limit;) {
+          const newline = text.indexOf("\n", start);
+          const end = newline < 0 ? text.length : newline;
+          yield text.slice(start, end > start && text.charCodeAt(end - 1) === 13 ? end - 1 : end);
+          lines++;
+          if (newline < 0) break;
+          start = newline + 1;
+        }
       }
-      position += length;
-      if (!length) {
-        if (pending.length) yield pending.toString("utf8").replace(/\r$/, "");
-        break;
-      }
-      const data = pending.length ? Buffer.concat([pending, chunk.subarray(0, length)]) : chunk.subarray(0, length);
-      capacity = Math.min(capacity * 2, 262_144);
-      // 整块解码到最后一个换行；块尾那半行留成 Buffer 等下一轮补齐，避免在 UTF-8 字符中间截断。
-      const split = data.lastIndexOf(10);
-      if (split < 0) {
-        pending = Buffer.from(data);
-        continue;
-      }
-      const text = data.toString("utf8", 0, split);
-      pending = Buffer.from(data.subarray(split + 1));
-      for (let start = 0; lines < limit;) {
-        const newline = text.indexOf("\n", start);
-        const end = newline < 0 ? text.length : newline;
-        yield text.slice(start, end > start && text.charCodeAt(end - 1) === 13 ? end - 1 : end);
-        lines++;
-        if (newline < 0) break;
-        start = newline + 1;
-      }
+    } catch {
+      return;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
     }
-  } catch {
-    return;
+  })();
+  const view: HeadLines = {
+    next: () => {
+      const step = gen.next();
+      return step.done ? undefined : step.value;
+    },
+    [Symbol.iterator]: () => gen,
+  };
+  try {
+    return fn(view);
   } finally {
-    if (fd !== undefined) closeSync(fd);
+    gen.return(undefined);
   }
+}
+
+function openTempWalSnapshot(copyPath: string, baseDir: string): Database {
+  const resolvedCopy = resolve(copyPath);
+  const resolvedBase = resolve(baseDir);
+  if (!resolvedCopy.startsWith(`${resolvedBase}${sep}`) || !basename(dirname(resolvedCopy)).startsWith(".agy-metadata-")) {
+    throw new Error(`refusing to open non-snapshot DB read-write: ${copyPath}`);
+  }
+  return new Database(resolvedCopy);
+}
+
+function openAgyRenameDb(dbFile: string, isArchive: boolean): Database {
+  if (isArchive) throw new CatalogError("invalid", "归档会话不支持重命名");
+  return new Database(dbFile);
 }
 
 function latest(paths: string[]): string | undefined {
@@ -633,30 +627,116 @@ function parseMetadata(adapter: Adapter, path: string): Metadata | null {
   return { ...parsed, first_msg: oneLine(parsed.first_msg, 240), model: parsed.model || tail.model, thinking_level: parsed.thinking_level || tail.thinking_level };
 }
 
-/** An archive adapter's parse inputs, cloneable into a worker; Claude titles are filled in by the caller. */
 export type AgySummaryMeta = { cwd: string; title: string; parentId: string; agentName: string };
-export type ArchiveParseJob = { tool: Tool; root: string; paths: string[]; indexed?: [string, ParsedMetadata | null][]; subagents?: [string, string][]; agyMeta?: [string, AgySummaryMeta][] };
+export type IndexFileItem = {
+  path: string;
+  role: "main" | "child" | "orphan";
+  kind?: "agent" | "tool_result_file";
+  parseMetadata: boolean;
+};
+export type IndexBatchJob = {
+  tool: Tool;
+  root: string;
+  archive: boolean;
+  items: IndexFileItem[];
+  toolOutTokenCap: number;
+  indexed?: [string, ParsedMetadata | null][];
+  subagents?: [string, string][];
+  agyMeta?: [string, AgySummaryMeta][];
+};
+export type IndexBatchResult = {
+  metadata?: Metadata | null | undefined;
+  tokens?: FileTokenPayload | undefined;
+  claudeTitle?: { id: string; title: string } | undefined;
+  unreadable?: boolean | undefined;
+};
 
-export function parseArchiveJob(job: ArchiveParseJob): (Metadata | null)[] {
-  const adapter = job.tool === "claude" ? new ClaudeAdapter(job.root, null, true)
-    : job.tool === "pi" ? new PiAdapter(job.root, true)
-      : job.tool === "agy" ? AgyAdapter.archiveParser(job.root, job.agyMeta ?? [])
-        : CodexAdapter.archiveParser(job.root, job.indexed ?? [], job.subagents ?? []);
-  return job.paths.map((path) => parseMetadata(adapter, path));
+function eventsToTokens(events: RawEvent[], toolOutTokenCap: number): FileTokenPayload {
+  const user: string[] = [], assistant: string[] = [], thinking: string[] = [], toolCall: string[] = [], toolOut: string[] = [];
+  for (const event of events) {
+    if (event.injected) continue;
+    if (event.kind === "user") user.push(event.text);
+    else if (event.kind === "assistant") assistant.push(event.text);
+    else if (event.kind === "thinking") thinking.push(event.text);
+    else if (event.kind === "tool_call") toolCall.push(event.text);
+    else toolOut.push(event.text);
+  }
+  return {
+    user: tokenizeText(user.join("\n")),
+    assistant: tokenizeText(assistant.join("\n")),
+    thinking: tokenizeText(thinking.join("\n")),
+    toolCall: tokenizeText(toolCall.join("\n"), { maxFreq: 5 }),
+    toolOut: tokenizeText(toolOut.join("\n"), { maxFreq: 1, maxUnique: toolOutTokenCap }),
+  };
 }
 
-async function runWorkers(jobs: ArchiveParseJob[]): Promise<(Metadata | null)[][]> {
-  const results: (Metadata | null)[][] = [];
+function extractClaudeTitle(text: string): { id: string; title: string } | undefined {
+  let id = "", custom = "", ai = "";
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.includes("-title")) continue;
+    const record = parseRecord(line);
+    if (!record) continue;
+    const sid = stringValue(record.sessionId);
+    if (!sid) continue;
+    if (record.type === "custom-title" && record.customTitle) { id = sid; custom = stringValue(record.customTitle); }
+    else if (record.type === "ai-title" && record.aiTitle) { id ||= sid; ai = stringValue(record.aiTitle); }
+  }
+  const title = custom || ai;
+  return id && title ? { id, title } : undefined;
+}
+
+export function runIndexBatch(job: IndexBatchJob): IndexBatchResult[] {
+  const adapter: JsonlAdapter = job.tool === "claude" ? new ClaudeAdapter(job.root, job.archive)
+    : job.tool === "pi" ? new PiAdapter(job.root, job.archive)
+      : job.tool === "agy" ? AgyAdapter.workerParser(job.root, job.archive, job.agyMeta ?? [])
+        : CodexAdapter.workerParser(job.root, job.archive, job.indexed ?? [], job.subagents ?? []);
+
+  return job.items.map((item): IndexBatchResult => {
+    let metadata: Metadata | null | undefined;
+    if (item.parseMetadata) {
+      try { metadata = parseMetadata(adapter, item.path); }
+      catch (error) {
+        if (error instanceof CatalogError && error.code === "unreadable") return { unreadable: true };
+        return { metadata: null };
+      }
+      if (metadata === null) return { metadata: null };
+    }
+    let text: string;
+    try {
+      text = readSession(item.path).toString("utf8");
+    } catch {
+      return { metadata, unreadable: true };
+    }
+    const claudeTitle = job.tool === "claude" && item.role === "main" ? extractClaudeTitle(text) : undefined;
+    let events: RawEvent[];
+    if (item.role !== "main" && item.kind === "tool_result_file") {
+      const lines = text.split(/\r?\n/);
+      if (lines.at(-1) === "") lines.pop();
+      events = lines.map((line) => ({ kind: "tool_output", text: line, timestamp: "" }));
+    } else if (item.role === "main" && job.tool === "claude") {
+      events = adapter.eventsFromText(text, (record) => !record.isSidechain);
+    } else {
+      events = adapter.eventsFromText(text);
+    }
+    if (claudeTitle && metadata && !metadata.upstream_name) {
+      metadata.upstream_name = claudeTitle.title;
+    }
+    return { metadata, tokens: eventsToTokens(events, job.toolOutTokenCap), claudeTitle };
+  });
+}
+
+async function runIndexWorkers(jobs: IndexBatchJob[]): Promise<IndexBatchResult[][]> {
+  const results: IndexBatchResult[][] = [];
   const workers = Array.from({ length: Math.min(jobs.length, Math.max(1, navigator.hardwareConcurrency - 1)) },
     // A compiled binary embeds the worker under its source path, which import.meta.url does not resolve to.
-    () => new Worker(import.meta.url.includes("/$bunfs/") ? "./src/metadataWorker.ts" : new URL("./metadataWorker.ts", import.meta.url)));
+    () => new Worker(import.meta.url.includes("/$bunfs/") ? "./src/indexWorker.ts" : new URL("./indexWorker.ts", import.meta.url)));
   let next = 0;
   try {
     await Promise.all(workers.map((worker) => new Promise<void>((resolve, reject) => {
       const send = () => {
         if (next >= jobs.length) return resolve();
         const index = next++;
-        worker.onmessage = (event: MessageEvent<(Metadata | null)[]>) => { results[index] = event.data; send(); };
+        worker.onmessage = (event: MessageEvent<IndexBatchResult[]>) => { results[index] = event.data; send(); };
         worker.postMessage(jobs[index]);
       };
       worker.onerror = (event) => reject(event.error ?? new Error(event.message));
@@ -671,7 +751,7 @@ async function runWorkers(jobs: ArchiveParseJob[]): Promise<(Metadata | null)[][
 abstract class JsonlAdapter implements Adapter {
   abstract readonly tool: Tool;
   discoveredCount = 0;
-  constructor(readonly root: string, private realPaths = false) {}
+  constructor(readonly root: string, protected realPaths = false) {}
   abstract discover(): string[];
   abstract parse(path: string): ParsedMetadata | null;
   abstract loadNames(paths: string[]): Map<string, string>;
@@ -679,9 +759,13 @@ abstract class JsonlAdapter implements Adapter {
 
   metadataSignature(_path: string): string { return ""; }
 
-  parseJob(paths: string[]): ArchiveParseJob { return { tool: this.tool, root: this.root, paths }; }
+  upstreamSignature(): string { return ""; }
 
-  async children(): Promise<Children> { return { files: [], unreadable: [] }; }
+  indexJob(items: IndexFileItem[], toolOutTokenCap: number): IndexBatchJob {
+    return { tool: this.tool, root: this.root, archive: this.realPaths, items, toolOutTokenCap };
+  }
+
+  async children(_knownFiles?: Map<string, StoredFileRow>): Promise<Children> { return { files: [], unreadable: [] }; }
 
   label(file: ChildFile): string { return file.thread; }
 
@@ -708,7 +792,7 @@ abstract class JsonlAdapter implements Adapter {
   /** Lines that cannot project to an event are skipped before JSON.parse. */
   protected projectable(_line: string): boolean { return true; }
 
-  protected eventsOf(text: string, keep: (record: Json) => boolean = () => true): RawEvent[] {
+  eventsFromText(text: string, keep: (record: Json) => boolean = () => true): RawEvent[] {
     const output: RawEvent[] = [];
     for (const line of text.split(/\r?\n/)) {
       if (!this.projectable(line)) continue;
@@ -718,6 +802,10 @@ abstract class JsonlAdapter implements Adapter {
       for (const event of this.project(record)) output.push({ ...event, timestamp });
     }
     return output;
+  }
+
+  protected eventsOf(text: string, keep: (record: Json) => boolean = () => true): RawEvent[] {
+    return this.eventsFromText(text, keep);
   }
 
   protected mainFile(id: string, path?: string): string {
@@ -730,6 +818,10 @@ abstract class JsonlAdapter implements Adapter {
     return this.eventsOf(readSession(this.mainFile(id, path)).toString("utf8"));
   }
 
+  singleFileEvents(path: string): RawEvent[] {
+    return this.eventsOf(readSession(path).toString("utf8"));
+  }
+
   childEvents(file: ChildFile): RawEvent[] {
     return this.eventsOf(readSession(file.path).toString("utf8"));
   }
@@ -737,61 +829,63 @@ abstract class JsonlAdapter implements Adapter {
 
 class ClaudeAdapter extends JsonlAdapter {
   readonly tool = "claude" as const;
-  private titleFiles = new Map<string, { signature: string; ai: Map<string, string>; custom: Map<string, string> }>();
-  private titlesLoaded = false;
 
-  constructor(root: string, private rgPath: string | null, private archive = false) { super(root, archive); }
+  constructor(root: string, private archive = false) { super(root, archive); }
 
   discover(): string[] {
-    return this.files(this.archive ? "**/*.jsonl" : "*/*.jsonl")
-      .filter((path) => !basename(path).startsWith("agent-") && (!this.archive || !relative(this.root, path).split(sep).includes("subagents")));
+    if (this.archive) {
+      return this.files("**/*.jsonl")
+        .filter((path) => !basename(path).startsWith("agent-") && !relative(this.root, path).split(sep).includes("subagents"));
+    }
+    const output: string[] = [];
+    if (!existsSync(this.root)) { this.discoveredCount = 0; return output; }
+    let discovered = 0;
+    try {
+      for (const project of readdirSync(this.root, { withFileTypes: true })) {
+        if (!project.isDirectory()) continue;
+        const projectDir = join(this.root, project.name);
+        let entries: Dirent[];
+        try { entries = readdirSync(projectDir, { withFileTypes: true }); } catch { continue; }
+        for (const entry of entries) {
+          if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+          discovered++;
+          if (!entry.name.startsWith("agent-")) output.push(join(projectDir, entry.name));
+        }
+      }
+    } catch {}
+    this.discoveredCount = discovered;
+    return output;
   }
 
   parse(path: string): ParsedMetadata | null {
-    let cwd = "", first = "", originalId = "", recognized = false, birth: number | undefined;
-    for (const line of readHeadLines(path, MAX_HEAD_LINES)) {
-      if (cwd && birth !== undefined && !line.includes('"user"')) continue;
-      const record = parseRecord(line);
-      if (!record) continue;
-      if (this.archive && record.isSidechain === true) return null;
-      originalId ||= stringValue(record.sessionId);
-      recognized ||= ["user", "assistant", "system"].includes(stringValue(record.type));
-      cwd ||= stringValue(record.cwd);
-      birth ??= isoToEpoch(record.timestamp);
-      if (!first && record.type === "user" && !record.isSidechain) {
-        const message = isRecord(record.message) ? record.message : this.archive ? record : {};
-        const text = contentText(message.content);
-        if (text && !text.startsWith("<") && !text.startsWith("Caveat:")) first = text;
+    return withHeadLines(path, MAX_HEAD_LINES, (lines) => {
+      let cwd = "", first = "", originalId = "", recognized = false, birth: number | undefined;
+      for (const line of lines) {
+        if (cwd && birth !== undefined && !line.includes('"user"')) continue;
+        const record = parseRecord(line);
+        if (!record) continue;
+        if (this.archive && record.isSidechain === true) return null;
+        originalId ||= stringValue(record.sessionId);
+        recognized ||= ["user", "assistant", "system"].includes(stringValue(record.type));
+        cwd ||= stringValue(record.cwd);
+        birth ??= isoToEpoch(record.timestamp);
+        if (!first && record.type === "user" && !record.isSidechain) {
+          const message = isRecord(record.message) ? record.message : this.archive ? record : {};
+          const text = contentText(message.content);
+          if (text && !text.startsWith("<") && !text.startsWith("Caveat:")) first = text;
+        }
+        if (cwd && first) break;
       }
-      if (cwd && first) break;
-    }
-    if (this.archive ? !recognized : !cwd) return null;
-    const id = this.archive && originalId ? originalId : basename(path, ".jsonl");
-    return { id, cwd: cwd || "?", first_msg: first, birth, upstream_name: this.archive ? this.archiveTitle(path, id) : "" };
-  }
-
-  archiveTitle(path: string, id: string): string {
-    const titles = this.titleFiles.get(resolve(path));
-    return titles?.custom.get(id) || titles?.ai.get(id) || "";
+      if (this.archive ? !recognized : !cwd) return null;
+      const id = this.archive && originalId ? originalId : basename(path, ".jsonl");
+      return { id, cwd: cwd || "?", first_msg: first, birth, upstream_name: "" };
+    });
   }
 
   loadNames(paths: string[]): Map<string, string> {
-    const current = new Map<string, string>();
-    for (const path of paths) try {
-      const stat = statSync(path);
-      current.set(resolve(path), `${stat.ctimeMs}:${stat.size}`);
-    } catch {}
-    const changed = [...current].filter(([path, signature]) => this.titleFiles.get(path)?.signature !== signature);
-    if (!this.titlesLoaded) this.titlesLoaded = this.scanTitles([...current], true);
-    else if (changed.length) this.scanTitles(changed, false);
-    for (const path of this.titleFiles.keys()) if (!current.has(path)) this.titleFiles.delete(path);
-
-    const ai = new Map<string, string>(), custom = new Map<string, string>();
-    for (const value of this.titleFiles.values()) {
-      for (const [id, name] of value.ai) ai.set(id, name);
-      for (const [id, name] of value.custom) custom.set(id, name);
-    }
-    // Claude writes sessions-index.json beside its project's session files, so reuse those directories instead of a second tree walk.
+    const custom = new Map<string, string>();
+    // Claude writes sessions-index.json beside its project's session files.
+    // Inline custom-title / ai-title records inside .jsonl files are extracted in-pass during indexing.
     for (const path of new Set(paths.map((path) => join(dirname(path), "sessions-index.json")))) {
       if (!this.allowed(path)) continue;
       try {
@@ -801,35 +895,7 @@ class ClaudeAdapter extends JsonlAdapter {
           if (!custom.has(stringValue(entry.sessionId))) custom.set(stringValue(entry.sessionId), stringValue(entry.customTitle));
       } catch {}
     }
-    for (const [id, name] of custom) ai.set(id, name);
-    return ai;
-  }
-
-  private scanTitles(files: [string, string][], initial: boolean): boolean {
-    const values = new Map(files.map(([path, signature]) => [path, {
-      signature, ai: new Map<string, string>(), custom: new Map<string, string>(),
-    }]));
-    const add = (path: string, line: string) => {
-      const value = values.get(resolve(path)), record = parseRecord(line), id = record && stringValue(record.sessionId);
-      if (!value || !record || !id) return;
-      if (record.type === "custom-title" && record.customTitle) value.custom.set(id, stringValue(record.customTitle));
-      else if (record.type === "ai-title" && record.aiTitle) value.ai.set(id, stringValue(record.aiTitle));
-    };
-    if (this.rgPath && existsSync(this.root)) {
-      const targets = initial && !this.archive ? [this.root] : [...values.keys()];
-      if (!targets.length) return true;
-      const result = Bun.spawnSync([this.rgPath, "--json", "-N", "--no-messages", "--no-ignore", "--hidden",
-        String.raw`"type"\s*:\s*"(?:ai|custom)-title"`, ...targets]);
-      if (result.exitCode > 1) return false;
-      for (const line of result.stdout.toString().split(/\r?\n/)) {
-        const event = parseRecord(line), data = event && isRecord(event.data) ? event.data : undefined;
-        const path = data && isRecord(data.path) ? stringValue(data.path.text) : "";
-        const lines = data && isRecord(data.lines) ? data.lines : undefined;
-        if (event?.type === "match" && path && lines) add(path, stringValue(lines.text).trimEnd());
-      }
-    } else for (const path of values.keys()) for (const line of readLines(path)) add(path, line);
-    for (const [path, value] of values) this.titleFiles.set(path, value);
-    return true;
+    return custom;
   }
 
   protected override projectable(line: string): boolean { return line.includes(this.archive ? '"content"' : '"message"'); }
@@ -855,6 +921,10 @@ class ClaudeAdapter extends JsonlAdapter {
   // Subagent files are sidechain throughout; only a main file drops sidechain records.
   override events(id: string, path?: string): RawEvent[] {
     return this.eventsOf(readSession(this.mainFile(id, path)).toString("utf8"), (record) => !record.isSidechain);
+  }
+
+  override singleFileEvents(path: string): RawEvent[] {
+    return this.eventsOf(readSession(path).toString("utf8"), (record) => !record.isSidechain);
   }
 
   override childEvents(file: ChildFile): RawEvent[] {
@@ -905,15 +975,38 @@ class ClaudeAdapter extends JsonlAdapter {
 class CodexAdapter extends JsonlAdapter {
   readonly tool = "codex" as const;
 
-  static archiveParser(root: string, indexed: [string, ParsedMetadata | null][], subagents: [string, string][]): CodexAdapter {
-    const adapter = new CodexAdapter(root, "", "", null, true);
+  static workerParser(root: string, archive: boolean, indexed: [string, ParsedMetadata | null][], subagents: [string, string][]): CodexAdapter {
+    const adapter = new CodexAdapter(root, "", "", null, archive);
     adapter.indexedMetadata = new Map(indexed);
     adapter.archiveSubagents = new Map(subagents);
     return adapter;
   }
 
-  override parseJob(paths: string[]): ArchiveParseJob {
-    return { ...super.parseJob(paths), indexed: [...this.indexedMetadata], subagents: [...this.archiveSubagents] };
+  override indexJob(items: IndexFileItem[], toolOutTokenCap: number): IndexBatchJob {
+    return { ...super.indexJob(items, toolOutTokenCap), indexed: [...this.indexedMetadata], subagents: [...this.archiveSubagents] };
+  }
+
+  override upstreamSignature(): string {
+    return [this.indexFile, this.stateFile, `${this.stateFile}-wal`].map((path) => {
+      try { const stat = statSync(path); return `${stat.ctimeMs}:${stat.mtimeMs}:${stat.size}`; } catch { return ""; }
+    }).join("|");
+  }
+
+  upstreamUpdate(path: string, prev: StoredSession): Partial<Metadata> | null {
+    const indexedPath = this.archive ? realPath(path) : resolve(path).replace(/\.zst$/, "");
+    if (this.archive && this.archiveSubagents.get(indexedPath) === prev.original_id) return null;
+    const indexed = this.indexedMetadata.get(indexedPath);
+    if (indexed === null) return null;
+    const model = (this.archive ? indexed?.model : this.models.get(prev.original_id)) || indexed?.model || prev.model;
+    const upstreamName = this.names.get(prev.original_id) || indexed?.upstream_name || prev.name;
+    return {
+      cwd: indexed?.cwd || prev.cwd,
+      first_msg: indexed?.first_msg || prev.first_msg,
+      birth: indexed?.birth ?? prev.birth,
+      model,
+      thinking_level: indexed?.thinking_level || prev.thinking_level || "",
+      upstream_name: upstreamName,
+    };
   }
 
   private firstMessages = new Map<string, string>();
@@ -943,47 +1036,47 @@ class CodexAdapter extends JsonlAdapter {
       const cwd = stringValue(payload?.cwd);
       return { ...indexed, ...(cwd ? { cwd } : {}), ...(birth === undefined ? {} : { birth }), ...historyBase(payload) };
     }
-    const lines = readHeadLines(path, MAX_HEAD_LINES + 1);
-    const meta = parseRecord(lines.next().value ?? "");
-    const legacy = this.archive && meta?.type === undefined && typeof meta?.id === "string"
-      && (typeof meta.instructions === "string" || meta.instructions === null) && isoToEpoch(meta.timestamp) !== undefined;
-    const payload = meta && isRecord(meta.payload) ? meta.payload : legacy ? meta : undefined;
-    const id = payload && stringValue(payload.id);
-    if (!meta || !payload || !id || payload.thread_source === "subagent"
-      || this.archive && (payload.source === "subagent" || isRecord(payload.source) && "subagent" in payload.source)) {
-      lines.return(undefined);
-      return null;
-    }
-    const owned = this.archive ? this.indexedMetadata.get(indexedPath) : undefined;
-    if (owned === null || this.archive && this.archiveSubagents.get(indexedPath) === id) { lines.return(undefined); return null; }
-    const indexed = owned?.id === id ? owned : undefined;
-    let first = (this.archive ? indexed?.first_msg : this.firstMessages.get(id))?.trim() ?? "";
-    if (!first || ["<", "#", "⚠"].some((prefix) => first.startsWith(prefix))) {
-      first = "";
-      for (const line of lines) {
-        if (!line.includes("user")) continue;
-        const record = parseRecord(line);
-        const value = legacy && record?.type === "message" ? record : record?.payload;
-        if (!isRecord(value)) continue;
-        if (value.type === "user_message") first = stringValue(value.message).trim();
-        else {
-          const item = isRecord(value.item) ? value.item : value;
-          if (item.role === "user") first = contentText(item.content);
-        }
-        if (first && !["<", "#", "⚠"].some((prefix) => first.startsWith(prefix))) break;
-        first = "";
+    return withHeadLines(path, MAX_HEAD_LINES + 1, (lines) => {
+      const meta = parseRecord(lines.next() ?? "");
+      const legacy = this.archive && meta?.type === undefined && typeof meta?.id === "string"
+        && (typeof meta.instructions === "string" || meta.instructions === null) && isoToEpoch(meta.timestamp) !== undefined;
+      const payload = meta && isRecord(meta.payload) ? meta.payload : legacy ? meta : undefined;
+      const id = payload && stringValue(payload.id);
+      if (!meta || !payload || !id || payload.thread_source === "subagent"
+        || this.archive && (payload.source === "subagent" || isRecord(payload.source) && "subagent" in payload.source)) {
+        return null;
       }
-    } else lines.return(undefined);
-    const model = this.archive ? indexed?.model : this.models.get(id);
-    return {
-      id,
-      cwd: stringValue(payload.cwd) || "?",
-      first_msg: first,
-      birth: isoToEpoch(payload.timestamp) ?? isoToEpoch(meta.timestamp),
-      upstream_name: this.archive ? indexed?.upstream_name ?? "" : "",
-      ...(model ? { model } : {}),
-      ...historyBase(payload),
-    };
+      const owned = this.archive ? this.indexedMetadata.get(indexedPath) : undefined;
+      if (owned === null || this.archive && this.archiveSubagents.get(indexedPath) === id) return null;
+      const indexed = owned?.id === id ? owned : undefined;
+      let first = (this.archive ? indexed?.first_msg : this.firstMessages.get(id))?.trim() ?? "";
+      if (!first || ["<", "#", "⚠"].some((prefix) => first.startsWith(prefix))) {
+        first = "";
+        for (const line of lines) {
+          if (!line.includes("user")) continue;
+          const record = parseRecord(line);
+          const value = legacy && record?.type === "message" ? record : record?.payload;
+          if (!isRecord(value)) continue;
+          if (value.type === "user_message") first = stringValue(value.message).trim();
+          else {
+            const item = isRecord(value.item) ? value.item : value;
+            if (item.role === "user") first = contentText(item.content);
+          }
+          if (first && !["<", "#", "⚠"].some((prefix) => first.startsWith(prefix))) break;
+          first = "";
+        }
+      }
+      const model = this.archive ? indexed?.model : this.models.get(id);
+      return {
+        id,
+        cwd: stringValue(payload.cwd) || "?",
+        first_msg: first,
+        birth: isoToEpoch(payload.timestamp) ?? isoToEpoch(meta.timestamp),
+        upstream_name: this.archive ? indexed?.upstream_name ?? "" : "",
+        ...(model ? { model } : {}),
+        ...historyBase(payload),
+      };
+    });
   }
 
   metadataSignature(path: string): string {
@@ -1124,13 +1217,22 @@ class CodexAdapter extends JsonlAdapter {
     return [];
   }
 
-  override async children(): Promise<Children> {
+  override async children(knownFiles?: Map<string, StoredFileRow>): Promise<Children> {
     const unreadable: Unreadable[] = [];
     const paths = walk(this.root, (parts) => parts.at(-1)!.endsWith(".jsonl") && (this.archive || parts.length === 4 && parts[3]!.startsWith("rollout-")), unreadable)
       .filter((path) => this.allowed(path));
+    // Skip reading 4KB heads for files already known to be main or skip with unchanged stat.
+    const toProbe = knownFiles ? paths.filter((path) => {
+      const existing = knownFiles.get(resolve(path));
+      if (!existing || (existing.role !== "main" && existing.role !== "skip") || existing.unreadable) return true;
+      try {
+        const st = statSync(path);
+        return existing.signature !== `${st.ctimeMs}:${st.mtimeMs}:${st.size}`;
+      } catch { return true; }
+    }) : paths;
     // A child's session_meta names itself and its parent in the first few hundred bytes, before base_instructions.
-    const head = await heads(paths, 4096, unreadable);
-    const files = paths.flatMap((path): ChildFile[] => {
+    const head = await heads(toProbe, 4096, unreadable);
+    const files = toProbe.flatMap((path): ChildFile[] => {
       const text = head.get(path) ?? "", indexed = this.archiveSubagents.get(realPath(path));
       if (!indexed && !/"thread_source":"subagent"|"parent_thread_id"|"subagent":\{/.test(text)) return [];
       const field = (name: string) => text.match(new RegExp(`"${name}":"([^"]*)"`))?.[1] ?? "";
@@ -1346,8 +1448,8 @@ class AgyAdapter extends JsonlAdapter {
   readonly tool = "agy" as const;
   readonly minSize = 1;
 
-  static archiveParser(root: string, meta: [string, AgySummaryMeta][]): AgyAdapter {
-    const adapter = new AgyAdapter(root, null, null, true);
+  static workerParser(root: string, archive: boolean, meta: [string, AgySummaryMeta][]): AgyAdapter {
+    const adapter = new AgyAdapter(root, null, null, archive);
     adapter.meta = new Map(meta);
     return adapter;
   }
@@ -1374,12 +1476,56 @@ class AgyAdapter extends JsonlAdapter {
     this.historyFile = join(root, "history.jsonl");
   }
 
-  override parseJob(paths: string[]): ArchiveParseJob {
-    return { ...super.parseJob(paths), agyMeta: [...this.meta] };
+  override indexJob(items: IndexFileItem[], toolOutTokenCap: number): IndexBatchJob {
+    return { ...super.indexJob(items, toolOutTokenCap), agyMeta: [...this.meta] };
+  }
+
+  override upstreamSignature(): string {
+    const dbSig = [this.dbFile, `${this.dbFile}-wal`, this.historyFile].map((path) => {
+      try { const stat = statSync(path); return `${stat.ctimeMs}:${stat.mtimeMs}:${stat.size}`; } catch { return ""; }
+    });
+    let annDirSig = "";
+    try { const st = statSync(this.annotationsDir); annDirSig = `${st.ctimeMs}:${st.mtimeMs}`; } catch {}
+    return [...dbSig, annDirSig].join("|");
+  }
+
+  upstreamUpdate(path: string, prev: StoredSession): Partial<Metadata> | null {
+    const entry = this.meta.get(agyConversationId(path));
+    if (entry?.parentId) return null;
+    return {
+      cwd: entry?.cwd || prev.cwd,
+      upstream_name: entry?.title || prev.name,
+    };
+  }
+
+  private liveBrainLogs(unreadable?: Unreadable[]): string[] {
+    const brain = join(this.root, "brain");
+    if (!existsSync(brain)) return [];
+    let entries: Dirent[];
+    try { entries = readdirSync(brain, { withFileTypes: true }); }
+    catch (error) {
+      unreadable?.push({ path: brain, reason: error instanceof Error ? error.message : String(error) });
+      return [];
+    }
+    const output: string[] = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const logs = join(brain, entry.name, ".system_generated", "logs");
+      const full = join(logs, "transcript_full.jsonl");
+      if (existsSync(full)) { output.push(full); continue; }
+      const compact = join(logs, "transcript.jsonl");
+      if (existsSync(compact)) output.push(compact);
+    }
+    return output;
   }
 
   discover(): string[] {
-    const candidates = this.files(this.archive ? "**/transcript*.jsonl" : "brain/*/.system_generated/logs/transcript*.jsonl");
+    if (!this.archive) {
+      const found = this.liveBrainLogs();
+      this.discoveredCount = found.length;
+      return found;
+    }
+    const candidates = this.files("**/transcript*.jsonl");
     return preferFullAgyLogs(candidates);
   }
 
@@ -1387,26 +1533,28 @@ class AgyAdapter extends JsonlAdapter {
     const id = agyConversationId(path);
     const entry = this.meta.get(id);
     if (entry?.parentId) return null;
-    let first = "", recognized = false, birth: number | undefined;
-    for (const line of readHeadLines(path, MAX_HEAD_LINES)) {
-      const record = parseRecord(line);
-      if (!record) continue;
-      if (typeof record.type === "string" && (typeof record.step_index === "number" || typeof record.source === "string")) recognized = true;
-      birth ??= isoToEpoch(record.created_at);
-      if (!first && record.type === "USER_INPUT" && record.source !== "SYSTEM" && record.source !== "SYSTEM_SDK") {
-        const text = unwrapAgyUserInput(stringValue(record.content));
-        if (text && !isInjected("user", text)) first = text;
+    return withHeadLines(path, MAX_HEAD_LINES, (lines) => {
+      let first = "", recognized = false, birth: number | undefined;
+      for (const line of lines) {
+        const record = parseRecord(line);
+        if (!record) continue;
+        if (typeof record.type === "string" && (typeof record.step_index === "number" || typeof record.source === "string")) recognized = true;
+        birth ??= isoToEpoch(record.created_at);
+        if (!first && record.type === "USER_INPUT" && record.source !== "SYSTEM" && record.source !== "SYSTEM_SDK") {
+          const text = unwrapAgyUserInput(stringValue(record.content));
+          if (text && !isInjected("user", text)) first = text;
+        }
+        if (recognized && birth !== undefined && first) break;
       }
-      if (recognized && birth !== undefined && first) break;
-    }
-    if (!recognized) return null;
-    return {
-      id,
-      cwd: entry?.cwd || "?",
-      first_msg: first,
-      birth,
-      upstream_name: this.archive ? entry?.title ?? "" : "",
-    };
+      if (!recognized) return null;
+      return {
+        id,
+        cwd: entry?.cwd || "?",
+        first_msg: first,
+        birth,
+        upstream_name: this.archive ? entry?.title ?? "" : "",
+      };
+    });
   }
 
   override metadataSignature(path: string): string {
@@ -1456,7 +1604,7 @@ class AgyAdapter extends JsonlAdapter {
         const dbCopy = join(snapshot, "summaries.db");
         copyFileSync(this.dbFile, dbCopy);
         if (existsSync(`${this.dbFile}-wal`)) copyFileSync(`${this.dbFile}-wal`, `${dbCopy}-wal`);
-        database = new Database(dbCopy);
+        database = openTempWalSnapshot(dbCopy, baseDir);
         const tables = new Set((database.query("SELECT name FROM sqlite_master WHERE type='table'").all() as Json[]).map((row) => stringValue(row.name)));
         if (tables.has("conversation_summaries")) {
           const columns = new Set((database.query("SELECT name FROM pragma_table_info('conversation_summaries')").all() as Json[]).map((row) => stringValue(row.name)));
@@ -1572,19 +1720,28 @@ class AgyAdapter extends JsonlAdapter {
     return [];
   }
 
-  override async children(): Promise<Children> {
+  override async children(knownFiles?: Map<string, StoredFileRow>): Promise<Children> {
     const unreadable: Unreadable[] = [];
-    const searchRoot = this.archive ? this.root : join(this.root, "brain");
-    const keep = this.archive
-      ? (parts: string[]) => parts.at(-1) === "transcript_full.jsonl" || parts.at(-1) === "transcript.jsonl"
-      : (parts: string[]) => parts.length === 4 && parts[1] === ".system_generated" && parts[2] === "logs"
-        && (parts[3] === "transcript_full.jsonl" || parts[3] === "transcript.jsonl");
-    const paths = preferFullAgyLogs(walk(searchRoot, keep, unreadable)).filter((path) => this.allowed(path));
+    const paths = this.archive
+      ? preferFullAgyLogs(walk(this.root, (parts) => parts.at(-1) === "transcript_full.jsonl" || parts.at(-1) === "transcript.jsonl", unreadable)).filter((path) => this.allowed(path))
+      : this.liveBrainLogs(unreadable).filter((path) => this.allowed(path));
     const files: ChildFile[] = [];
     for (const path of paths) {
       const thread = agyConversationId(path);
-      const parentOriginalId = this.meta.get(thread)?.parentId;
-      if (parentOriginalId) files.push({ kind: "agent", path, thread, parentOriginalId });
+      if (this.namesLoaded) {
+        const parentOriginalId = this.meta.get(thread)?.parentId;
+        if (parentOriginalId) files.push({ kind: "agent", path, thread, parentOriginalId });
+      } else if (knownFiles) {
+        const known = knownFiles.get(resolve(path));
+        if (known && (known.role === "child" || known.role === "orphan")) {
+          files.push({
+            kind: "agent",
+            path,
+            thread: known.thread,
+            ...(known.owner_id ? { parentOriginalId: known.owner_id } : {}),
+          });
+        }
+      }
     }
     return { files, unreadable };
   }
@@ -1626,7 +1783,7 @@ class AgyAdapter extends JsonlAdapter {
     if (existsSync(this.dbFile)) {
       let database: Database | undefined;
       try {
-        database = new Database(this.dbFile);
+        database = openAgyRenameDb(this.dbFile, this.archive);
         database.run("PRAGMA busy_timeout = 3000");
         const exists = database.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_summaries'").get();
         if (exists) database.query("UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?").run(name, id);
@@ -1662,6 +1819,15 @@ function added(now: Date): string {
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
 }
 
+function statSignature(path: string): string {
+  try {
+    const st = statSync(path);
+    return `${st.ctimeMs}:${st.mtimeMs}:${st.size}`;
+  } catch {
+    return "";
+  }
+}
+
 export class SessionCatalog {
   private bindings: Binding[];
   private liveBindings: Binding[];
@@ -1672,21 +1838,17 @@ export class SessionCatalog {
   private platform: NodeJS.Platform;
   private codexPath: string | null;
   private diagnostics: SourceDiagnostic[] = [];
-  /** Child directories the last childIndex() could not read; replaced on every call. */
   private childDiagnostics: SourceDiagnostic[] = [];
   private marksFile: string;
   private settingsFile: string;
   private dataDirectory: string;
-  private metadataFile: string;
-  private metadataState: "unloaded" | "clean" | "dirty" = "unloaded";
-  private metadata = new Map<string, { signature: string; value: Metadata | null }>();
+  private searchIndex: SearchIndex;
   private index: { expires: number; rows: Session[] } | undefined;
   private archiveRows: Session[] | undefined;
-  /** Scans await file prefetches midway, so they run one at a time over the shared caches. */
+  /** Serializes syncs so concurrent requests share one SQLite write pass. */
   private scan: Promise<unknown> = Promise.resolve();
   private locations = new Map<string, Located>();
   private now: () => Date;
-  private rgPath: string | null | undefined;
 
   constructor(options: CatalogOptions = {}) {
     const home = options.home ?? homeDirectory();
@@ -1696,7 +1858,6 @@ export class SessionCatalog {
     const pi = join(home, ".pi", "agent", "sessions");
     const agyCli = join(home, ".gemini", "antigravity-cli");
     const agyApp = join(home, ".gemini", "antigravity");
-    const rg = options.rgPath === undefined ? Bun.which("rg") : options.rgPath;
     const dataDirectory = options.dataDirectory ?? userDataDirectory(home, options.environment, options.platform);
     const useHostEnv = options.home === undefined || options.environment !== undefined;
     const agyLsAddress = options.agyLsAddress !== undefined ? options.agyLsAddress : (useHostEnv ? environment.ANTIGRAVITY_LS_ADDRESS ?? null : null);
@@ -1706,7 +1867,7 @@ export class SessionCatalog {
     this.codexPath = options.codexPath === undefined ? Bun.which("codex") : options.codexPath;
     this.dataDirectory = dataDirectory;
     this.liveBindings = [
-      { adapter: new ClaudeAdapter(claude, rg), rootId: "claude" },
+      { adapter: new ClaudeAdapter(claude), rootId: "claude" },
       { adapter: new CodexAdapter(join(codex, "sessions"), join(codex, "session_index.jsonl"), join(codex, "state_5.sqlite"),
         this.codexPath), rootId: "codex" },
       { adapter: new PiAdapter(pi), rootId: "pi" },
@@ -1718,9 +1879,17 @@ export class SessionCatalog {
     this.explicitSourcesFile = options.sourcesFile !== undefined || environment.AGENT_SESSIONS_SOURCES_FILE !== undefined;
     this.marksFile = join(dataDirectory, "stars.json");
     this.settingsFile = join(dataDirectory, "settings.json");
-    this.metadataFile = join(dataDirectory, "metadata-cache.json");
     this.now = options.now ?? (() => new Date());
-    this.rgPath = options.rgPath;
+    this.searchIndex = new SearchIndex({
+      dataDirectory,
+      codeVersion: indexCodeVersion(),
+      ...(options.softLimitBytes !== undefined ? { softLimitBytes: options.softLimitBytes } : {}),
+      ...(options.hardLimitBytes !== undefined ? { hardLimitBytes: options.hardLimitBytes } : {}),
+    });
+  }
+
+  close(): void {
+    this.searchIndex.close();
   }
 
   getSettings(): DashboardSettings {
@@ -1738,16 +1907,36 @@ export class SessionCatalog {
     return settings;
   }
 
-  /** scope "live" rescans only live roots and reuses archive rows from the last full scan; scope "archive" serves that cache unless fresh. */
+  async indexStatus(): Promise<IndexStatus> {
+    await this.serializedSync("all", false);
+    return this.searchIndex.status();
+  }
+
+  async rebuildIndex(): Promise<IndexStatus> {
+    const task = this.scan.then(() => withRealpathMemo(() => this.coldRebuild()));
+    this.scan = task.catch(() => {});
+    await task;
+    this.index = this.archiveRows = undefined;
+    return this.searchIndex.status();
+  }
+
+  async optimizeIndex(): Promise<{ beforeBytes: number; afterBytes: number }> {
+    await this.serializedSync("all", false);
+    return this.searchIndex.optimize();
+  }
+
+  /** scope "live" rescans only live roots and reuses archive rows from SQLite; scope "archive" rescans archives when fresh. */
   async list(options: { fresh?: boolean; tool?: Tool; scope?: "live" | "archive" } = {}): Promise<Session[]> {
     const { fresh, tool, scope } = options;
     if (scope === "archive" && !fresh && this.archiveRows) return structuredClone(this.archiveRows);
     if (!fresh && !tool && !scope && this.index && this.index.expires > Date.now()) return structuredClone(this.index.rows);
-    const live = scope === "live", scan = this.scan.then(() => withRealpathMemo(() => this.build(!live)));
-    this.scan = scan.catch(() => {});
-    const built = await scan;
-    if (!live) this.archiveRows = built.filter((row) => row.source_kind === "archive");
-    const rows = live ? [...built, ...this.archiveRows ?? []].sort(compareSessions) : built;
+
+    await this.serializedSync(scope === "live" ? "live" : "all", Boolean(fresh) && scope !== "live");
+    const marks = this.loadMarks();
+    const storedAll = this.searchIndex.listSessions();
+    const rows = storedAll.map((s) => this.hydrateSession(s, marks)).sort(compareSessions);
+    this.rebuildLocations(storedAll);
+    this.archiveRows = rows.filter((row) => row.source_kind === "archive");
     this.index = { expires: Date.now() + INDEX_TTL_MS, rows };
     const scoped = scope ? rows.filter((row) => (row.source_kind === "archive") === (scope === "archive")) : rows;
     return structuredClone(tool ? scoped.filter((row) => row.tool === tool) : scoped);
@@ -1763,83 +1952,240 @@ export class SessionCatalog {
 
   /**
    * Sessions whose meta fields, main thread and child threads together contain every term (case-insensitive literal).
-   * Every candidate file is attributed to a result or counted in coverage; an unreadable file is counted, never fatal.
+   * Backed by SQLite FTS5 + BM25F + recency with Top-K literal verification for 100% precision.
    */
   async find(query: SessionQuery, limit = 20): Promise<{ total: number; results: SearchResult[]; coverage: SearchCoverage }> {
-    const rg = this.rgPath === undefined ? Bun.which("rg") : this.rgPath;
-    if (!rg) throw new CatalogError("missing_rg", "需要 ripgrep (rg)，请安装并加入 PATH");
     const terms = parseTerms(query.terms);
-    const coverage: SearchCoverage = { scanned_files: 0, candidate_files: 0, unclassified_files: 0, partial_files: 0, injected_only_files: 0, unreadable_files: 0, orphan_files: 0, unreadable: [], orphans: [] };
-    if (!terms.length) return { total: 0, results: [], coverage };
-    const all = await this.list({ fresh: true });
-    const index = await withRealpathMemo(() => this.childIndex());
-    const inRange = (birth: number, mtime: number) => (query.since === undefined || mtime >= query.since) && (query.until === undefined || birth <= query.until);
-    const prefix = query.cwd && (query.cwd.endsWith(sep) ? query.cwd : query.cwd + sep);
-    const underCwd = (cwd: string) => !query.cwd || cwd === query.cwd || cwd.startsWith(prefix!);
-    const toolAllowed = (tool: Tool) => !query.tools?.length || query.tools.includes(tool);
-    const owners: Owner[] = [];
-    for (const row of all) if (inRange(row.birth, row.mtime) && toolAllowed(row.tool) && underCwd(row.cwd) && !query.exclude?.includes(row.id))
-      owners.push({ kind: "row", row, meta: metaHits(row, terms), main: this.mainFiles(row), children: index.children.get(row.id) ?? [] });
-    for (const child of index.orphans) if (inRange(child.mtime, child.mtime) && toolAllowed(child.adapter.tool) && underCwd(headCwd(child.path)))
-      owners.push({ kind: "orphan", child });
-    // A thread is the unit of reading: a main thread may span several Codex segment files.
-    const childThread = (child: ChildEntry): ScanThread => ({ paths: [child.path], child, load: () => child.adapter.childEvents(child) });
-    const threadsOf = (owner: Owner): ScanThread[] => owner.kind === "orphan" ? [childThread(owner.child)]
-      : [{ paths: owner.main, load: () => this.mainEvents(owner.row) }, ...owner.children.map(childThread)];
-    const paths = owners.flatMap((owner) => threadsOf(owner).flatMap((thread) => thread.paths));
-    // Time and cwd live inside the file, so an unreadable one cannot be ruled out by those filters.
-    const unowned = index.unreadable.filter(({ tool }) => toolAllowed(tool)).map(({ path }) => path);
-    coverage.scanned_files = paths.length + unowned.length;
-    coverage.candidate_files = coverage.unreadable_files = unowned.length;
-    coverage.unreadable.push(...unowned);
-    const { found, unreadable } = await grepTerms(rg, terms, paths);
-    const touched = (path: string) => unreadable.has(path) || found.some((hits) => hits.has(path));
-    const results: SearchResult[] = [];
-    for (const owner of owners) {
-      const threads = threadsOf(owner), meta = owner.kind === "row" ? owner.meta : { seen: new Set<number>(), best: [] };
-      // An unreadable file may hold any term, so it keeps its owner in play.
-      const possible = (term: number) => meta.seen.has(term) || threads.some(({ paths: files }) => files.some((path) => unreadable.has(path) || found[term]!.has(path)));
-      if (!terms.every((_, term) => possible(term))) continue;
-      const read = threads.flatMap(({ paths: all, child, load }): ReadThread[] => {
-        const files = all.filter(touched);
-        if (!files.length) return [];
-        if (files.some((path) => unreadable.has(path))) return [{ files, child }];
-        try { return [{ files, child, tally: tally(load(), terms, child?.thread ?? "main") }]; }
-        catch (error) { if (error instanceof CatalogError) return [{ files, child }]; throw error; }
-      });
-      const outcome = verdicts(terms.length, meta.seen, read.map((thread) => thread.tally));
-      read.forEach((thread, position) => {
-        coverage.candidate_files += thread.files.length;
-        const verdict = outcome[position]!;
-        if (verdict === "unreadable") { coverage.unreadable_files += thread.files.length; coverage.unreadable.push(...thread.files); }
-        else if (verdict === "injected_only") coverage.injected_only_files += thread.files.length;
-        else if (verdict === "partial") coverage.partial_files += thread.files.length;
-        else if (verdict === "unclassified") coverage.unclassified_files += thread.files.length;
-        else if (owner.kind === "orphan") coverage.orphan_files += thread.files.length;
-      });
-      if (meta.seen.size < terms.length && !outcome.includes("match")) continue;
-      const hit = read.flatMap(({ child, tally: counts }) => counts ? [{ child, tally: counts }] : []);
-      if (owner.kind === "orphan") {
-        coverage.orphans.push({ path: owner.child.path, label: owner.child.adapter.label(owner.child), hits: hit[0]?.tally.hits ?? 0 });
-        continue;
-      }
-      const match = summarize(meta, hit.find((thread) => !thread.child)?.tally,
-        hit.flatMap(({ child, tally: counts }) => child ? [{ thread: child.thread, label: child.adapter.label(child), tally: counts }] : []));
-      results.push({ ...owner.row, snippet: match.best[0]?.snippet ?? "", match });
+    const emptyCoverage: SearchCoverage = {
+      indexed_files: 0,
+      matched_files: 0,
+      unreadable_files: 0,
+      orphan_files: 0,
+      evicted_tool_out_files: 0,
+      unreadable: [],
+      orphans: [],
+    };
+    if (!terms.length) return { total: 0, results: [], coverage: emptyCoverage };
+
+    await this.serializedSync("all", false);
+    const marks = this.loadMarks();
+    this.syncMarksToMetaFts(marks);
+
+    const candidates = this.searchIndex.searchCandidates(terms.map((t) => t.text), {
+      ...(query.since !== undefined ? { since: query.since } : {}),
+      ...(query.until !== undefined ? { until: query.until } : {}),
+      ...(query.tools !== undefined ? { tools: query.tools } : {}),
+      ...(query.cwd !== undefined ? { cwd: query.cwd } : {}),
+      ...(query.exclude !== undefined ? { exclude: query.exclude } : {}),
+      ...(query.sort !== undefined ? { sort: query.sort } : {}),
+      nowSec: this.now().getTime() / 1000,
+    });
+
+    const coverage: SearchCoverage = {
+      indexed_files: candidates.indexedFilesCount,
+      matched_files: candidates.matchedFilesCount,
+      unreadable_files: candidates.unreadablePaths.length,
+      orphan_files: 0,
+      evicted_tool_out_files: candidates.evictedToolOutCount,
+      unreadable: [...candidates.unreadablePaths],
+      orphans: [],
+    };
+
+    if (candidates.needsLiteralScan && candidates.literalScope) {
+      return this.literalFallbackSearch(terms, query, limit, marks, candidates.literalScope, coverage);
     }
-    coverage.orphans.sort((left, right) => right.hits - left.hits);
+
+    const offset = Math.max(0, Math.floor(query.offset ?? 0));
+    const slice = offset > 0 ? candidates.owners.slice(offset) : candidates.owners;
+    const verified: SearchResult[] = [];
+    const unreadableSet = new Set(coverage.unreadable);
+    const highFreq = candidates.owners.length > limit;
+    let checked = 0;
+
+    for (const candidate of slice) {
+      if (verified.length >= limit) break;
+      checked++;
+      const row = this.hydrateSession(candidate.session, marks);
+      const location = this.ensureLocation(candidate.session);
+      if (!location) continue;
+      const meta = metaHits(row, terms);
+      const mainMatched = candidate.matchedFiles.some((f) => f.role !== "child" || f.path === row.source_path);
+      const childFiles = candidate.matchedFiles
+        .filter((f) => f.role === "child" && f.owner_id === row.id)
+        .sort((a, b) => b.mtime - a.mtime);
+
+      const seen = new Set<number>(meta.seen);
+      let mainTally: Tally | undefined;
+      if (mainMatched) {
+        try {
+          mainTally = tally(location.adapter.events(location.originalId, location.path), terms, "main");
+          for (const idx of mainTally.seen) seen.add(idx);
+        } catch (error) {
+          if (error instanceof CatalogError) {
+            if (!unreadableSet.has(row.source_path)) { unreadableSet.add(row.source_path); coverage.unreadable.push(row.source_path); }
+          } else throw error;
+        }
+      }
+
+      const childTallies: { thread: string; label: string; tally: Tally }[] = [];
+      let childReads = 0;
+      for (const cf of childFiles) {
+        if (highFreq && seen.size === terms.length && childReads >= 3) break;
+        const adapter = this.adapterForFile(cf);
+        if (!adapter) continue;
+        childReads++;
+        const childSpec: ChildFile = cf.path.endsWith(".txt")
+          ? { kind: "tool_result_file", path: cf.path, thread: cf.thread, parentOriginalId: "" }
+          : { kind: "agent", path: cf.path, thread: cf.thread };
+        try {
+          const t = tally(adapter.childEvents(childSpec), terms, cf.thread);
+          if (t.hits > 0 || t.seen.size > 0) {
+            for (const idx of t.seen) seen.add(idx);
+            childTallies.push({ thread: cf.thread, label: cf.label || adapter.label(childSpec), tally: t });
+          }
+        } catch (error) {
+          if (error instanceof CatalogError) {
+            if (!unreadableSet.has(cf.path)) { unreadableSet.add(cf.path); coverage.unreadable.push(cf.path); }
+          } else throw error;
+        }
+      }
+
+      if (seen.size < terms.length) continue;
+
+      const match = summarize(meta, mainTally, childTallies);
+      verified.push({ ...row, snippet: match.best[0]?.snippet ?? "", match });
+    }
+
+    // Verify matched orphan files (skip on paginated offset > 0; cap to 5 on high-frequency searches)
+    const orphanLimit = offset > 0 ? 0 : Math.min(candidates.orphans.length, highFreq ? 5 : 20);
+    for (let i = 0; i < orphanLimit; i++) {
+      const of = candidates.orphans[i]!.file;
+      const adapter = this.adapterForFile(of);
+      if (!adapter) continue;
+      const childSpec: ChildFile = of.path.endsWith(".txt")
+        ? { kind: "tool_result_file", path: of.path, thread: of.thread, parentOriginalId: "" }
+        : { kind: "agent", path: of.path, thread: of.thread };
+      try {
+        const t = tally(adapter.childEvents(childSpec), terms, of.thread);
+        if (t.seen.size === terms.length) {
+          coverage.orphan_files++;
+          coverage.orphans.push({ path: of.path, label: of.label || adapter.label(childSpec), hits: t.hits });
+        }
+      } catch (error) {
+        if (error instanceof CatalogError) {
+          if (!unreadableSet.has(of.path)) { unreadableSet.add(of.path); coverage.unreadable.push(of.path); }
+        } else throw error;
+      }
+    }
+    coverage.unreadable_files = coverage.unreadable.length;
+    coverage.orphans.sort((a, b) => b.hits - a.hits);
+
+    const remainingUnchecked = slice.length - checked;
+    const total = Math.min(offset, candidates.owners.length) + verified.length + remainingUnchecked;
+    return { total, results: verified.slice(0, limit), coverage };
+  }
+
+  /** In-process literal scan over DB-filtered files (only for 1-char CJK, pure punctuation, or >64-char tokens). */
+  private literalFallbackSearch(
+    terms: Term[],
+    query: SessionQuery,
+    limit: number,
+    marks: Marks,
+    scope: NonNullable<ReturnType<SearchIndex["searchCandidates"]>["literalScope"]>,
+    coverage: SearchCoverage,
+  ): { total: number; results: SearchResult[]; coverage: SearchCoverage } {
+    const results: SearchResult[] = [];
+    const unreadableSet = new Set(coverage.unreadable);
+    let matchedFiles = 0;
+
+    for (const stored of scope.sessions) {
+      const row = this.hydrateSession(stored, marks);
+      const location = this.ensureLocation(stored);
+      if (!location) continue;
+      const meta = metaHits(row, terms);
+      let mainTally: Tally | undefined;
+      try {
+        const t = tally(location.adapter.events(location.originalId, location.path), terms, "main");
+        if (t.hits > 0) { mainTally = t; matchedFiles++; }
+      } catch (error) {
+        if (error instanceof CatalogError) {
+          if (!unreadableSet.has(row.source_path)) { unreadableSet.add(row.source_path); coverage.unreadable.push(row.source_path); }
+        } else throw error;
+      }
+      const childTallies: { thread: string; label: string; tally: Tally }[] = [];
+      for (const cf of scope.filesByOwner.get(stored.id) ?? []) {
+        if (cf.role !== "child") continue;
+        const adapter = this.adapterForFile(cf);
+        if (!adapter) continue;
+        const childSpec: ChildFile = cf.path.endsWith(".txt")
+          ? { kind: "tool_result_file", path: cf.path, thread: cf.thread, parentOriginalId: "" }
+          : { kind: "agent", path: cf.path, thread: cf.thread };
+        try {
+          const t = tally(adapter.childEvents(childSpec), terms, cf.thread);
+          if (t.hits > 0) {
+            matchedFiles++;
+            childTallies.push({ thread: cf.thread, label: cf.label || adapter.label(childSpec), tally: t });
+          }
+        } catch (error) {
+          if (error instanceof CatalogError) {
+            if (!unreadableSet.has(cf.path)) { unreadableSet.add(cf.path); coverage.unreadable.push(cf.path); }
+          } else throw error;
+        }
+      }
+      const seen = new Set<number>(meta.seen);
+      if (mainTally) for (const idx of mainTally.seen) seen.add(idx);
+      for (const ct of childTallies) for (const idx of ct.tally.seen) seen.add(idx);
+      if (seen.size < terms.length) continue;
+      const match = summarize(meta, mainTally, childTallies);
+      results.push({ ...row, snippet: match.best[0]?.snippet ?? "", match });
+    }
+
+    for (const of of scope.orphanFiles) {
+      const adapter = this.adapterForFile(of);
+      if (!adapter) continue;
+      const childSpec: ChildFile = of.path.endsWith(".txt")
+        ? { kind: "tool_result_file", path: of.path, thread: of.thread, parentOriginalId: "" }
+        : { kind: "agent", path: of.path, thread: of.thread };
+      try {
+        const t = tally(adapter.childEvents(childSpec), terms, of.thread);
+        if (t.seen.size === terms.length) {
+          matchedFiles++;
+          coverage.orphan_files++;
+          coverage.orphans.push({ path: of.path, label: of.label || adapter.label(childSpec), hits: t.hits });
+        }
+      } catch (error) {
+        if (error instanceof CatalogError) {
+          if (!unreadableSet.has(of.path)) { unreadableSet.add(of.path); coverage.unreadable.push(of.path); }
+        } else throw error;
+      }
+    }
+
+    coverage.matched_files = matchedFiles;
+    coverage.unreadable_files = coverage.unreadable.length;
+    coverage.orphans.sort((a, b) => b.hits - a.hits);
     results.sort((left, right) => left.match.tier - right.match.tier || compareSessions(left, right));
-    return { total: results.length, results: results.slice(0, limit), coverage };
+    const offset = Math.max(0, Math.floor(query.offset ?? 0));
+    return { total: results.length, results: results.slice(offset, offset + limit), coverage };
   }
 
   /** Windows of one Session's event streams (main thread, then child threads), so a reader never needs the whole Transcript. */
   async excerpt(id: string, spec: ExcerptSpec): Promise<Excerpt> {
     const session = await this.exact(id);
-    const index = await withRealpathMemo(() => this.childIndex());
-    const threads = [
+    const childRows = this.searchIndex.getChildFiles(id).filter((cf) => !cf.unreadable);
+    const childThreads: Thread[] = [];
+    for (const cf of childRows) {
+      const adapter = this.adapterForFile(cf);
+      if (!adapter) continue;
+      const childSpec: ChildFile = cf.path.endsWith(".txt")
+        ? { kind: "tool_result_file", path: cf.path, thread: cf.thread, parentOriginalId: "" }
+        : { kind: "agent", path: cf.path, thread: cf.thread };
+      try {
+        childThreads.push({ thread: cf.thread, label: cf.label || adapter.label(childSpec), events: adapter.childEvents(childSpec) });
+      } catch {}
+    }
+    const threads: Thread[] = [
       { thread: "main", label: "main", events: this.mainEvents(session) },
-      ...(index.children.get(id) ?? []).sort((left, right) => left.path.localeCompare(right.path))
-        .map((child) => ({ thread: child.thread, label: child.adapter.label(child), events: child.adapter.childEvents(child) })),
+      ...childThreads,
     ];
     const terms = "around" in spec ? parseTerms(spec.around) : [];
     if ("around" in spec && !terms.length) throw new CatalogError("invalid", "缺少要定位的词");
@@ -1859,20 +2205,15 @@ export class SessionCatalog {
     return location.adapter.events(location.originalId, location.path);
   }
 
-  /** The files a row's main thread is read from: its own file and, for a continued Codex rollout, the older segments. */
-  private mainFiles(row: Session): string[] {
-    const location = this.locations.get(row.id);
-    if (!location?.history) return [row.source_path];
-    try { return [row.source_path, ...location.adapter.history(location.path)]; }
-    // A broken chain fails mainEvents() too, which counts the row's file as unreadable.
-    catch (error) { if (error instanceof CatalogError) return [row.source_path]; throw error; }
-  }
-
   async resolve(prefix: string): Promise<Session> {
-    const matches = (await this.list({ fresh: true })).filter(({ id }) => id.startsWith(prefix));
+    await this.serializedSync("all", false);
+    const marks = this.loadMarks();
+    const matches = this.searchIndex.resolveByPrefix(prefix);
     if (!matches.length) throw new CatalogError("not_found", `没有 session 匹配 '${prefix}'`);
     if (matches.length > 1) throw new CatalogError("ambiguous", `id 前缀 '${prefix}' 匹配到 ${matches.length} 个 session，需要更长前缀`);
-    return matches[0]!;
+    const stored = matches[0]!;
+    this.ensureLocation(stored);
+    return this.hydrateSession(stored, marks);
   }
 
   async listStars(): Promise<{ id: string; added: string; note: string }[]> {
@@ -1914,29 +2255,38 @@ export class SessionCatalog {
     const session = await this.exact(id);
     const location = this.location(id);
     if (location.source) throw new CatalogError("invalid", sourceCopy.errors.readonly);
-    await location.adapter.rename(location.originalId, name.trim(), location.path);
+    const trimmed = name.trim();
+    await location.adapter.rename(location.originalId, trimmed, location.path);
+    const marks = this.loadMarks();
     if (session.tool === "codex" || session.tool === "agy") {
-      const marks = this.loadMarks(), mark = marks[id];
+      const mark = marks[id];
       if (mark?.name) {
         delete mark.name;
         if (!meaningful(mark)) delete marks[id];
         this.saveMarks(marks);
       }
     }
+    const stored = this.searchIndex.getSessionById(id);
+    if (stored) {
+      const updatedStored: StoredSession = { ...stored, name: oneLine(trimmed, 120) };
+      const mark = marks[id];
+      this.searchIndex.updateSessionName(id, updatedStored.name, buildMetaFtsInput(updatedStored, mark?.note ?? "", mark?.name ?? ""));
+    }
     this.index = undefined;
   }
 
-  private discoverSources(): void {
+  private discoverSources(): string {
     const { sources, diagnostics } = readSources(this.sourcesFile, this.home);
     this.diagnostics = diagnostics;
     if (this.explicitSourcesFile && !existsSync(this.sourcesFile)) this.diagnostics.push({ source_id: "config", level: "error", message: sourceCopy.errors.missingConfig });
     const bindings: Binding[] = [...this.liveBindings];
     const retained = new Map<string, Binding>();
+    const rootSigs: string[] = [statSignature(this.sourcesFile)];
     for (const source of sources) for (const root of source.roots) {
       const key = JSON.stringify([source.id, root.id, root.tool, root.path]);
       let binding = this.archiveBindings.get(key);
       if (!binding) {
-        const adapter = root.tool === "claude" ? new ClaudeAdapter(root.path, this.rgPath === undefined ? Bun.which("rg") : this.rgPath, true)
+        const adapter = root.tool === "claude" ? new ClaudeAdapter(root.path, true)
           : root.tool === "pi" ? new PiAdapter(root.path, true)
           : root.tool === "agy" ? new AgyAdapter(root.path, null, null, true, this.dataDirectory)
           : new CodexAdapter(root.path, join(root.path, "session_index.jsonl"), join(root.path, "state_5.sqlite"), null, true, this.dataDirectory);
@@ -1944,47 +2294,88 @@ export class SessionCatalog {
       } else binding.source = source;
       retained.set(key, binding);
       bindings.push(binding);
+      rootSigs.push(`${key}:${statSignature(root.path)}`);
     }
     this.archiveBindings = retained;
     this.bindings = bindings;
+    return rootSigs.join("\n");
   }
 
-  /** Attributes every child file of the last scan to a row, walking child-of-child chains; the rest are orphans. */
-  private async childIndex(): Promise<ChildIndex> {
-    const rowIds = new Map<Adapter, Map<string, string>>(), rowPaths = new Set<string>();
-    for (const [id, location] of this.locations) {
-      const ids = rowIds.get(location.adapter) ?? new Map<string, string>();
-      ids.set(location.originalId, id);
-      rowIds.set(location.adapter, ids);
-      rowPaths.add(resolve(location.path));
+  private hydrateSession(stored: StoredSession, marks: Marks): Session {
+    const mark = marks[stored.id];
+    const name = stored.tool === "codex" || stored.tool === "agy"
+      ? stored.name || mark?.name || ""
+      : mark?.name || stored.name;
+    return {
+      id: stored.id,
+      ...(stored.source_kind === "archive" ? {
+        ...(stored.session_id !== undefined ? { session_id: stored.session_id } : {}),
+        ...(stored.source_id !== undefined ? { source_id: stored.source_id } : {}),
+        ...(stored.source_label !== undefined ? { source_label: stored.source_label } : {}),
+        ...(stored.source_scope !== undefined ? { source_scope: stored.source_scope } : {}),
+        source_kind: "archive" as const,
+        root_id: stored.root_id,
+        ...(stored.primary_action ? { primary_action: stored.primary_action } : {}),
+      } : stored.primary_action ? { primary_action: stored.primary_action } : {}),
+      tool: stored.tool,
+      ...(stored.client ? { client: stored.client } : {}),
+      source_path: stored.source_path,
+      cwd: stored.cwd,
+      name: oneLine(name, 120),
+      first_msg: stored.first_msg,
+      mtime: stored.mtime,
+      birth: stored.birth,
+      size_kb: stored.size_kb,
+      model: stored.model,
+      ...(stored.thinking_level ? { thinking_level: stored.thinking_level } : {}),
+      starred: isStarred(mark),
+      star_note: mark?.note ?? "",
+      archived: Boolean(mark?.archived),
+      ...(mark?.pinned ? { pinned: true } : {}),
+      status: mark?.status ?? "",
+    };
+  }
+
+  private bindingForStored(stored: StoredSession): Binding | undefined {
+    if (stored.source_kind === "live") {
+      return this.liveBindings.find((b) => b.rootId === stored.root_id);
     }
-    const index: ChildIndex = { children: new Map(), orphans: [], unreadable: [] };
-    this.childDiagnostics = [];
-    for (const { adapter, source, rootId } of this.bindings) {
-      const { files, unreadable } = await adapter.children();
-      const parents = new Map(files.flatMap((file) => file.kind === "agent" ? [[file.thread, file.parentOriginalId] as const] : []));
-      const ids = rowIds.get(adapter);
-      for (const file of files) {
-        if (rowPaths.has(resolve(file.path))) continue;
-        let mtime: number;
-        try { mtime = statSync(file.path).mtimeMs / 1000; }
-        catch (error) { unreadable.push({ path: file.path, reason: error instanceof Error ? error.message : String(error) }); continue; }
-        let parent = file.parentOriginalId, owner: string | undefined;
-        for (const seen = new Set<string>(); parent && !seen.has(parent); parent = parents.get(parent)) {
-          seen.add(parent);
-          owner = ids?.get(parent);
-          if (owner) break;
-        }
-        const entry: ChildEntry = { ...file, adapter, mtime };
-        if (!owner) index.orphans.push(entry);
-        else index.children.set(owner, [...index.children.get(owner) ?? [], entry]);
-      }
-      for (const { path, reason } of unreadable) {
-        index.unreadable.push({ path, reason, tool: adapter.tool });
-        this.childDiagnostics.push({ source_id: source?.id ?? "live", root_id: rootId, level: "error", message: sourceCopy.errors.childUnreadable(`${path}: ${reason}`) });
-      }
+    for (const b of this.archiveBindings.values()) {
+      if (b.source?.id === stored.source_id && b.rootId === stored.root_id && b.adapter.tool === stored.tool) return b;
     }
-    return index;
+    return undefined;
+  }
+
+  private adapterForFile(file: StoredFileRow): Adapter | undefined {
+    if (file.scope === "live") {
+      return this.liveBindings.find((b) => b.rootId === file.root_id)?.adapter;
+    }
+    for (const b of this.archiveBindings.values()) {
+      if (b.rootId === file.root_id && b.adapter.tool === file.tool && b.adapter.allowed(file.path)) return b.adapter;
+    }
+    return undefined;
+  }
+
+  private ensureLocation(stored: StoredSession): Located | undefined {
+    const existing = this.locations.get(stored.id);
+    if (existing && existing.path === stored.source_path) return existing;
+    const binding = this.bindingForStored(stored);
+    if (!binding) return undefined;
+    const loc: Located = {
+      adapter: binding.adapter,
+      ...(binding.source ? { source: binding.source } : {}),
+      rootId: binding.rootId,
+      path: stored.source_path,
+      originalId: stored.original_id,
+      ...(stored.history_base ? { history: true as const } : {}),
+    };
+    this.locations.set(stored.id, loc);
+    return loc;
+  }
+
+  private rebuildLocations(storedAll: StoredSession[]): void {
+    this.locations.clear();
+    for (const s of storedAll) this.ensureLocation(s);
   }
 
   private location(id: string): Located {
@@ -1993,184 +2384,538 @@ export class SessionCatalog {
     return location;
   }
 
-  private recordKey(file: DiscoveredFile, id: string): string {
+  private recordKey(file: { source?: ArchiveSource; rootId: string; adapter: Adapter; path: string }, id: string): string {
     const identity = [file.source?.id ?? "live", file.rootId, file.adapter.tool, id, relative(file.adapter.root, file.path)];
     return `${file.source ? "archive" : "live"}:${new Bun.CryptoHasher("sha256").update(JSON.stringify(identity)).digest("hex")}`;
   }
 
-  private async build(archive: boolean): Promise<Session[]> {
-    if (this.metadataState === "unloaded") this.loadMetadataCache();
-    if (archive) this.discoverSources();
-    else this.diagnostics = this.diagnostics.filter((report) => report.source_id !== "live");
+  private async serializedSync(scope: "live" | "all", forceArchive: boolean): Promise<void> {
+    const task = this.scan.then(() => withRealpathMemo(() => this.syncInternal(scope, forceArchive)));
+    this.scan = task.catch(() => {});
+    await task;
+  }
+
+  private async coldRebuild(): Promise<void> {
+    const archiveSig = this.discoverSources();
     const marks = this.loadMarks();
+    const marksSig = statSignature(this.marksFile);
+    const liveRealPaths = new Set<string>();
+    const livePayload = await this.prepareScopeSync("live", this.liveBindings, new Map(), new Map(), marks, 0, true, undefined, liveRealPaths);
+    const archiveBindings = [...this.archiveBindings.values()];
+    const archivePayload = await this.prepareScopeSync("archive", archiveBindings, new Map(), new Map(), marks, 0, true, liveRealPaths);
+    this.searchIndex.coldBuild([livePayload, archivePayload], {
+      archive_indexed: "1",
+      archive_source_sig: archiveSig,
+      marks_sig: marksSig,
+    });
+    this.refreshChildDiagnosticsFromDb();
+  }
+
+  private async syncInternal(scope: "live" | "all", forceArchive: boolean): Promise<void> {
+    const archiveSig = scope === "all" ? this.discoverSources() : "";
+    if (!this.searchIndex.hasValidDb()) {
+      await this.coldRebuild();
+      return;
+    }
+
+    const marks = this.loadMarks();
+    const toolOutCap = this.searchIndex.getToolOutTokenCap();
+
+    // Always sync live roots (~24ms on warm runs)
+    const liveFiles = this.searchIndex.getFilesByScope("live");
+    const liveSessions = this.searchIndex.getSessionsByScope("live");
+    const liveRealPaths = new Set<string>();
+    const livePayload = await this.prepareScopeSync("live", this.liveBindings, liveFiles, liveSessions, marks, toolOutCap, false, undefined, liveRealPaths);
+    this.searchIndex.applyScopeSync(livePayload);
+
+    // Sync archive roots only when forced, unindexed, or sources.json / archive root dirs changed
+    if (scope === "all") {
+      const archiveIndexed = this.searchIndex.getKv("archive_indexed") === "1";
+      const prevArchiveSig = this.searchIndex.getKv("archive_source_sig") ?? "";
+      if (forceArchive || !archiveIndexed || archiveSig !== prevArchiveSig) {
+        const archiveFiles = this.searchIndex.getFilesByScope("archive");
+        const archiveSessions = this.searchIndex.getSessionsByScope("archive");
+        const archiveBindings = [...this.archiveBindings.values()];
+        const archivePayload = await this.prepareScopeSync("archive", archiveBindings, archiveFiles, archiveSessions, marks, toolOutCap, false, liveRealPaths);
+        archivePayload.kvUpdates.archive_indexed = "1";
+        archivePayload.kvUpdates.archive_source_sig = archiveSig;
+        this.searchIndex.applyScopeSync(archivePayload);
+      } else {
+        for (const { source, rootId } of this.archiveBindings.values()) {
+          if (source) this.diagnostics.push({ source_id: source.id, root_id: rootId, level: "info", message: "cached" });
+        }
+      }
+    }
+
+    this.refreshChildDiagnosticsFromDb();
+  }
+
+  private refreshChildDiagnosticsFromDb(): void {
+    const dirs = this.searchIndex.getUnreadableDirs();
+    this.childDiagnostics = dirs.map((dir) => ({
+      source_id: dir.source_id,
+      root_id: dir.root_id,
+      level: "error" as const,
+      message: sourceCopy.errors.childUnreadable(`${dir.path}: ${dir.reason}`),
+    }));
+  }
+
+  private syncMarksToMetaFts(marks: Marks): void {
+    const marksSig = statSignature(this.marksFile);
+    if (marksSig === (this.searchIndex.getKv("marks_sig") ?? "")) return;
+    // Refresh fts_meta for all sessions so star_note and local name changes are immediately searchable.
+    const updates: MetaFtsInput[] = [];
+    for (const stored of this.searchIndex.listSessions()) {
+      const mark = marks[stored.id];
+      updates.push(buildMetaFtsInput(stored, mark?.note ?? "", mark?.name ?? ""));
+    }
+    this.searchIndex.updateMetaFts(updates, { marks_sig: marksSig });
+  }
+
+  private async prepareScopeSync(
+    scope: "live" | "archive",
+    bindings: Binding[],
+    existingFiles: Map<string, StoredFileRow>,
+    existingSessions: Map<string, StoredSession>,
+    marks: Marks,
+    toolOutTokenCap: number,
+    isCold: boolean,
+    excludeRealPaths?: Set<string>,
+    collectRealPaths?: Set<string>,
+  ): Promise<ScopeSyncPayload> {
+    const isArchive = scope === "archive";
     const names = new Map<Adapter, Map<string, string>>();
-    const files: DiscoveredFile[] = [];
-    const seenPaths = new Set<string>();
+    const discovered: DiscoveredFile[] = [];
+    const seenPaths = new Set<string>(excludeRealPaths ?? []);
     const reports = new Map<Adapter, SourceDiagnostic>();
-    for (const binding of archive ? this.bindings : this.liveBindings) {
+    const kvUpdates: Record<string, string> = {};
+    const upstreamChanged = new Map<Adapter, boolean>();
+
+    const existingSessionsByPath = new Map<string, StoredSession>();
+    for (const s of existingSessions.values()) existingSessionsByPath.set(s.source_path, s);
+
+    for (const binding of bindings) {
       const { adapter, source, rootId } = binding;
       const report: SourceDiagnostic = { source_id: source?.id ?? "live", root_id: rootId, level: "info", message: "", discovered: 0, valid: 0, skipped: 0 };
       reports.set(adapter, report);
       try {
         if (source && !statSync(adapter.root).isDirectory()) throw new Error(sourceCopy.errors.notDirectory);
         const paths = adapter.discover();
-        names.set(adapter, adapter.loadNames(paths));
         if (source) paths.sort();
         report.discovered = adapter.discoveredCount;
         report.skipped = adapter.discoveredCount - paths.length;
+
+        const upKey = `upstream:${scope}:${source?.id ?? "live"}:${rootId}`;
+        const upSig = adapter.upstreamSignature();
+        const prevUpSig = isCold ? "" : (this.searchIndex.getKv(upKey) ?? "");
+        const upDirty = isCold || (upSig !== "" && upSig !== prevUpSig);
+
+        const bindingFiles: DiscoveredFile[] = [];
+        let anyFileDirty = false;
         for (const path of paths) {
           if (!adapter.allowed(path)) { report.skipped!++; continue; }
           const real = realPath(path);
-          if (source && seenPaths.has(real)) { report.skipped!++; continue; }
-          const stat = statSync(real);
-          if (!stat.isFile() || !source && stat.size < (adapter.minSize ?? MIN_SIZE) && !path.endsWith(".zst")) { report.skipped!++; continue; }
-          seenPaths.add(real);
-          files.push({ ...binding, path: resolve(path), stat });
+          if (excludeRealPaths?.has(real) || (source && seenPaths.has(real))) { report.skipped!++; continue; }
+          let stat: Stats;
+          try { stat = statSync(real); } catch { report.skipped!++; continue; }
+          if (!stat.isFile() || (!source && stat.size < (adapter.minSize ?? MIN_SIZE) && !path.endsWith(".zst"))) { report.skipped!++; continue; }
+          if (source) seenPaths.add(real);
+          const resolved = resolve(path);
+          bindingFiles.push({ ...binding, path: resolved, stat });
+          const prev = existingFiles.get(resolved);
+          const baseSig = `${stat.ctimeMs}:${stat.mtimeMs}:${stat.size}`;
+          if (!prev || prev.unreadable || prev.signature !== baseSig) {
+            anyFileDirty = true;
+          }
         }
+
+        // Only reload upstream SQLite / pbtxt / sessions-index when upstream changed or new/edited files exist.
+        if (upDirty || anyFileDirty) {
+          names.set(adapter, adapter.loadNames(bindingFiles.map((f) => f.path)));
+          if (upSig) kvUpdates[upKey] = upSig;
+        } else {
+          names.set(adapter, new Map());
+        }
+        upstreamChanged.set(adapter, upDirty);
+        discovered.push(...bindingFiles);
       } catch (error) {
         report.level = "error";
         report.message = sourceCopy.errors.inaccessible(error instanceof Error ? error.message : sourceCopy.errors.read);
       }
       if (source || report.message) this.diagnostics.push(report);
     }
-    const parsed: { file: DiscoveredFile; metadata: Metadata }[] = [];
-    const liveFiles = new Map<string, DiscoveredFile>();
-    const rootCounts = new Map<Adapter, Map<string, number>>();
-    const entries = files.map((file) => this.metadataEntry(file));
-    const misses = entries.filter(({ key, signature }) => this.metadata.get(key)?.signature !== signature);
-    const offloaded = misses.length >= WORKER_THRESHOLD ? misses.filter(({ file }) => file.source) : [];
-    const workers = offloaded.length ? this.parseInWorkers(offloaded) : undefined;
-    await this.parseInline(workers ? misses.filter(({ file }) => !file.source) : misses);
-    if (workers) await workers;
-    for (const entry of entries) {
-      const { file } = entry, metadata = this.cached(entry);
-      const report = reports.get(file.adapter);
-      if (!metadata) { if (report) report.skipped!++; continue; }
-      if (report) report.valid!++;
-      parsed.push({ file, metadata });
-      const counts = rootCounts.get(file.adapter) ?? new Map<string, number>();
-      counts.set(metadata.id, (counts.get(metadata.id) ?? 0) + 1);
-      rootCounts.set(file.adapter, counts);
-      if (!file.source && (!liveFiles.has(metadata.id) || file.stat.mtimeMs > liveFiles.get(metadata.id)!.stat.mtimeMs))
-        liveFiles.set(metadata.id, file);
+
+    // Determine which main files need full parsing + FTS indexing vs reusing cached StoredSession
+    // Upstream-only changes (state_5.sqlite / conversation_summaries.db WAL) update metadata in memory without re-tokenizing unchanged JSONL bodies.
+    // Known unchanged child/orphan/skip files are skipped immediately without re-parsing.
+    type MainTask = { file: DiscoveredFile; signature: string; prevFile?: StoredFileRow | undefined; prevSession?: StoredSession | undefined; knownNonMain?: boolean };
+    const mainTasks: MainTask[] = [];
+    const mainToIndex: MainTask[] = [];
+    for (const file of discovered) {
+      const signature = `${file.stat.ctimeMs}:${file.stat.mtimeMs}:${file.stat.size}`;
+      const prevFile = existingFiles.get(file.path);
+      const prevSession = existingSessionsByPath.get(file.path);
+      const upDirty = upstreamChanged.get(file.adapter) ?? false;
+      const unchangedNonMain = Boolean(prevFile && !prevFile.unreadable && prevFile.signature === signature && prevFile.role !== "main" && !upDirty);
+      const task: MainTask = { file, signature, prevFile, prevSession, knownNonMain: unchangedNonMain };
+      mainTasks.push(task);
+      if (unchangedNonMain) continue;
+      if (!prevFile || prevFile.signature !== signature || prevFile.unreadable || !prevSession) {
+        mainToIndex.push(task);
+      }
     }
-    for (const report of reports.values()) if (!report.message)
-      report.message = sourceCopy.counts(report.discovered!, report.valid!, report.skipped!);
-    const rows: Session[] = [], locations = new Map(archive ? [] : [...this.locations].filter(([, location]) => location.source));
-    const archiveRoots = this.bindings.filter((binding) => binding.source).map((binding) => binding.adapter.root);
-    for (const { file, metadata } of parsed) {
-      if (!file.source && liveFiles.get(metadata.id) !== file) continue;
-      const id = file.source ? this.recordKey(file, metadata.id) : metadata.id;
-      locations.set(id, { ...file, originalId: metadata.id, ...(metadata.history_base ? { history: true as const } : {}) });
-      const mark = marks[id];
-      const rootName = file.source && rootCounts.get(file.adapter)!.get(metadata.id)! > 1 ? "" : names.get(file.adapter)?.get(metadata.id);
-      const upstream = metadata.upstream_name || rootName || "";
-      const name = file.adapter.tool === "codex" || file.adapter.tool === "agy" ? upstream || mark?.name || "" : mark?.name || upstream;
+
+    // Run indexing (metadata + event projection + tokenization) for changed main files
+    const indexedMainResults = await this.executeIndexTasks(
+      mainToIndex.map((t) => ({ adapter: t.file.adapter, item: { path: t.file.path, role: "main" as const, parseMetadata: true } })),
+      toolOutTokenCap,
+    );
+    const mainResultByPath = new Map<string, IndexBatchResult>();
+    mainToIndex.forEach((t, i) => mainResultByPath.set(t.file.path, indexedMainResults[i]!));
+
+    // Assemble sessions & main files
+    const liveWinners = new Map<string, { file: DiscoveredFile; meta: Metadata }>();
+    const rootCounts = new Map<Adapter, Map<string, number>>();
+    const validMains: { task: MainTask; meta: Metadata; result?: IndexBatchResult | undefined }[] = [];
+    const unreadableMainFiles: IndexedFileInput[] = [];
+
+    const skippedMainTasks: MainTask[] = [];
+    for (const task of mainTasks) {
+      const { file } = task;
+      const report = reports.get(file.adapter);
+      if (task.knownNonMain) {
+        if (report) report.skipped!++;
+        skippedMainTasks.push(task);
+        continue;
+      }
+      const res = mainResultByPath.get(file.path);
+      let meta: Metadata | null = null;
+      if (res) {
+        if (res.unreadable) {
+          if (report) report.skipped!++;
+          unreadableMainFiles.push({
+            path: file.path, owner_id: null, role: "main", thread: "main", label: "main",
+            tool: file.adapter.tool, scope, root_id: file.rootId, signature: task.signature,
+            mtime: file.stat.mtimeMs / 1000, cwd: "", unreadable: true,
+          });
+          continue;
+        }
+        meta = res.metadata ?? null;
+      } else if (task.prevSession) {
+        const s = task.prevSession;
+        const upDirty = upstreamChanged.get(file.adapter) ?? false;
+        const patch = upDirty && file.adapter.upstreamUpdate ? file.adapter.upstreamUpdate(file.path, s) : undefined;
+        if (patch === null) {
+          meta = null;
+        } else {
+          meta = {
+            id: s.original_id,
+            cwd: patch?.cwd ?? s.cwd,
+            first_msg: patch?.first_msg ?? s.first_msg,
+            birth: patch?.birth ?? s.birth,
+            upstream_name: patch?.upstream_name ?? s.name,
+            model: patch?.model ?? s.model,
+            thinking_level: patch?.thinking_level ?? s.thinking_level ?? "",
+            ...(s.history_base ? { history_base: s.history_base } : {}),
+          };
+        }
+      }
+      if (!meta) { if (report) report.skipped!++; skippedMainTasks.push(task); continue; }
+      if (report) report.valid!++;
+      validMains.push({ task, meta, result: res });
+      const counts = rootCounts.get(file.adapter) ?? new Map<string, number>();
+      counts.set(meta.id, (counts.get(meta.id) ?? 0) + 1);
+      rootCounts.set(file.adapter, counts);
+      if (!file.source) {
+        const cur = liveWinners.get(meta.id);
+        if (!cur || file.stat.mtimeMs > cur.file.stat.mtimeMs) liveWinners.set(meta.id, { file, meta });
+      }
+    }
+
+    for (const report of reports.values()) {
+      if (!report.message) report.message = sourceCopy.counts(report.discovered!, report.valid!, report.skipped!);
+    }
+
+    const archiveRoots = [...this.archiveBindings.values()].map((b) => b.adapter.root);
+    const sessions: StoredSession[] = [];
+    const historyEdges: { owner_id: string; segment_path: string }[] = [];
+    const metaFtsUpdates: MetaFtsInput[] = [];
+    const upsertFiles: IndexedFileInput[] = [...unreadableMainFiles];
+    const relocateFiles: ScopeSyncPayload["relocateFiles"] = [];
+    const presentPaths = new Set<string>(unreadableMainFiles.map((f) => f.path));
+
+    const rowIdsByAdapter = new Map<Adapter, Map<string, string>>();
+    const rowPaths = new Set<string>();
+
+    for (const { task, meta, result } of validMains) {
+      const { file } = task;
+      if (!file.source && liveWinners.get(meta.id)?.file !== file) {
+        skippedMainTasks.push(task);
+        continue;
+      }
+      const id = file.source ? this.recordKey(file, meta.id) : meta.id;
+      const rootName = file.source && rootCounts.get(file.adapter)!.get(meta.id)! > 1 ? "" : names.get(file.adapter)?.get(meta.id);
+      const upDirty = upstreamChanged.get(file.adapter) ?? false;
+      const upstream = result
+        ? (meta.upstream_name || rootName || "")
+        : (upDirty && rootName ? rootName : (meta.upstream_name || rootName || ""));
       const agyClient = !file.source && file.adapter instanceof AgyAdapter ? file.adapter.client : undefined;
-      rows.push({
+      const primaryAction = file.source
+        ? archiveAction({ tool: file.adapter.tool, cwd: meta.cwd, path: file.path }, file.source, archiveRoots, join(this.home, ".pi", "agent", "sessions"), this.platform)
+        : agyClient === "app" ? { kind: "path" as const, value: file.path } : undefined;
+
+      const stored: StoredSession = {
         id,
-        ...(file.source ? { session_id: metadata.id, source_id: file.source.id, source_label: file.source.label,
-          ...(file.source.scope ? { source_scope: file.source.scope } : {}), source_kind: "archive" as const, root_id: file.rootId,
-          primary_action: archiveAction({ tool: file.adapter.tool, cwd: metadata.cwd, path: resolve(file.path) }, file.source, archiveRoots, join(this.home, ".pi", "agent", "sessions"), this.platform) }
-          : agyClient === "app" ? { primary_action: { kind: "path" as const, value: resolve(file.path) } }
-          : {}),
         tool: file.adapter.tool,
         ...(agyClient ? { client: agyClient } : {}),
-        source_path: resolve(file.path),
-        cwd: metadata.cwd,
-        name: oneLine(name, 120),
-        first_msg: oneLine(metadata.first_msg, 240),
+        source_kind: isArchive ? "archive" : "live",
+        ...(file.source ? {
+          source_id: file.source.id,
+          source_label: file.source.label,
+          ...(file.source.scope ? { source_scope: file.source.scope } : {}),
+          session_id: meta.id,
+        } : {}),
+        root_id: file.rootId,
+        source_path: file.path,
+        original_id: meta.id,
+        cwd: meta.cwd,
+        name: oneLine(upstream, 120),
+        first_msg: oneLine(meta.first_msg, 240),
+        birth: meta.birth ?? file.stat.mtimeMs / 1000,
         mtime: file.stat.mtimeMs / 1000,
-        birth: metadata.birth ?? file.stat.mtimeMs / 1000,
         size_kb: Math.floor(file.stat.size / 1024),
-        model: metadata.model,
-        ...(metadata.thinking_level ? { thinking_level: metadata.thinking_level } : {}),
-        starred: isStarred(mark),
-        star_note: mark?.note ?? "",
-        archived: Boolean(mark?.archived),
-        ...(mark?.pinned ? { pinned: true } : {}),
-        status: mark?.status ?? "",
+        model: meta.model,
+        ...(meta.thinking_level ? { thinking_level: meta.thinking_level } : {}),
+        ...(meta.history_base ? { history_base: meta.history_base } : {}),
+        ...(primaryAction ? { primary_action: primaryAction } : {}),
+      };
+      sessions.push(stored);
+      presentPaths.add(file.path);
+      rowPaths.add(file.path);
+      collectRealPaths?.add(realPath(file.path));
+
+      let idsMap = rowIdsByAdapter.get(file.adapter);
+      if (!idsMap) rowIdsByAdapter.set(file.adapter, idsMap = new Map());
+      idsMap.set(meta.id, id);
+
+      if (meta.history_base) {
+        try {
+          for (const segPath of file.adapter.history(file.path)) {
+            historyEdges.push({ owner_id: id, segment_path: resolve(segPath) });
+          }
+        } catch {}
+      }
+
+      const prevSession = task.prevSession;
+      if (isCold || !prevSession || result || prevSession.name !== stored.name || prevSession.cwd !== stored.cwd || prevSession.first_msg !== stored.first_msg) {
+        const mark = marks[id];
+        metaFtsUpdates.push(buildMetaFtsInput(stored, mark?.note ?? "", mark?.name ?? ""));
+      }
+
+      if (result) {
+        upsertFiles.push({
+          path: file.path, owner_id: id, role: "main", thread: "main", label: "main",
+          tool: file.adapter.tool, scope, root_id: file.rootId, signature: task.signature,
+          mtime: stored.mtime, cwd: stored.cwd, unreadable: false,
+          ...(result.tokens ? { tokens: result.tokens } : {}),
+        });
+      } else if (task.prevFile && (task.prevFile.owner_id !== id || task.prevFile.role !== "main" || task.prevFile.cwd !== stored.cwd)) {
+        relocateFiles.push({ file_id: task.prevFile.file_id, owner_id: id, role: "main", thread: "main", label: "main", cwd: stored.cwd });
+      }
+    }
+
+    // Discover and incrementally index child + orphan files
+    const unreadableDirs: UnreadableDirRow[] = [];
+    type ChildTask = {
+      adapter: Adapter;
+      rootId: string;
+      file: ChildFile;
+      path: string;
+      ownerId: string | null;
+      role: "child" | "orphan";
+      mtime: number;
+      signature: string;
+      prevFile?: StoredFileRow | undefined;
+    };
+    const childTasks: ChildTask[] = [];
+    const childToIndex: ChildTask[] = [];
+    const validOwnerIds = new Set(sessions.map((s) => s.id));
+
+    for (const { adapter, source, rootId } of bindings) {
+      const { files: cfiles, unreadable } = await adapter.children(isCold ? undefined : existingFiles);
+      const parents = new Map(cfiles.flatMap((file) => file.kind === "agent" ? [[file.thread, file.parentOriginalId] as const] : []));
+      const ids = rowIdsByAdapter.get(adapter);
+
+      const seenChildReal = new Set<string>();
+      for (const file of cfiles) {
+        const resolved = resolve(file.path);
+        const real = realPath(resolved);
+        if (rowPaths.has(resolved) || excludeRealPaths?.has(real) || seenChildReal.has(real)) continue;
+        seenChildReal.add(real);
+        collectRealPaths?.add(real);
+        let st: Stats;
+        try { st = statSync(resolved); }
+        catch (error) {
+          unreadable.push({ path: resolved, reason: error instanceof Error ? error.message : String(error) });
+          continue;
+        }
+        let parent = file.parentOriginalId, owner: string | undefined;
+        for (const seen = new Set<string>(); parent && !seen.has(parent); parent = parents.get(parent)) {
+          seen.add(parent);
+          owner = ids?.get(parent) ?? (validOwnerIds.has(parent) ? parent : undefined);
+          if (owner) break;
+        }
+        const ownerId = owner ?? null;
+        const role: "child" | "orphan" = ownerId ? "child" : "orphan";
+        const signature = `${st.ctimeMs}:${st.mtimeMs}:${st.size}`;
+        const prevFile = existingFiles.get(resolved);
+        const ct: ChildTask = {
+          adapter, rootId, file: { ...file, path: resolved }, path: resolved,
+          ownerId, role, mtime: st.mtimeMs / 1000, signature, prevFile,
+        };
+        childTasks.push(ct);
+        presentPaths.add(resolved);
+        if (!prevFile || prevFile.signature !== signature || prevFile.unreadable || prevFile.role === "skip") {
+          childToIndex.push(ct);
+        }
+      }
+
+      for (const { path, reason } of unreadable) {
+        const resolved = resolve(path);
+        let isDir = false;
+        try { isDir = statSync(resolved).isDirectory(); } catch {}
+        if (isDir) {
+          unreadableDirs.push({ path: resolved, tool: adapter.tool, scope, source_id: source?.id ?? "live", root_id: rootId, reason });
+        } else {
+          // Unreadable child file (e.g., chmod 000 Codex child or tool-result file)
+          presentPaths.add(resolved);
+          upsertFiles.push({
+            path: resolved, owner_id: null, role: "orphan", thread: basename(resolved), label: basename(resolved),
+            tool: adapter.tool, scope, root_id: rootId, signature: `unreadable:${statSignature(resolved)}`,
+            mtime: 0, cwd: "", unreadable: true,
+          });
+        }
+      }
+    }
+
+    const indexedChildResults = await this.executeIndexTasks(
+      childToIndex.map((ct) => ({
+        adapter: ct.adapter,
+        item: { path: ct.path, role: ct.role, kind: ct.file.kind, parseMetadata: false },
+      })),
+      toolOutTokenCap,
+    );
+    const childResultByPath = new Map<string, IndexBatchResult>();
+    childToIndex.forEach((ct, i) => childResultByPath.set(ct.path, indexedChildResults[i]!));
+
+    for (const ct of childTasks) {
+      const res = childResultByPath.get(ct.path);
+      if (res) {
+        if (res.unreadable) {
+          upsertFiles.push({
+            path: ct.path, owner_id: ct.ownerId, role: ct.role, thread: ct.file.thread, label: ct.file.thread,
+            tool: ct.adapter.tool, scope, root_id: ct.rootId, signature: ct.signature,
+            mtime: ct.mtime, cwd: "", unreadable: true,
+          });
+          continue;
+        }
+        const label = ct.adapter.label(ct.file);
+        const cwd = ct.role === "orphan" ? headCwd(ct.path) : "";
+        upsertFiles.push({
+          path: ct.path, owner_id: ct.ownerId, role: ct.role, thread: ct.file.thread, label,
+          tool: ct.adapter.tool, scope, root_id: ct.rootId, signature: ct.signature,
+          mtime: ct.mtime, cwd, unreadable: false,
+          ...(res.tokens ? { tokens: res.tokens } : {}),
+        });
+      } else if (ct.prevFile) {
+        const cwd = ct.role === "orphan" ? (ct.prevFile.cwd || headCwd(ct.path)) : "";
+        if (ct.prevFile.owner_id !== ct.ownerId || ct.prevFile.role !== ct.role || ct.prevFile.thread !== ct.file.thread || ct.prevFile.cwd !== cwd) {
+          relocateFiles.push({
+            file_id: ct.prevFile.file_id, owner_id: ct.ownerId, role: ct.role,
+            thread: ct.file.thread, label: ct.prevFile.label, cwd,
+          });
+        }
+      }
+    }
+
+    // Record non-main, non-child skipped files (e.g. malformed/sidechain) so future runs skip them in 0ms.
+    for (const task of skippedMainTasks) {
+      if (presentPaths.has(task.file.path)) continue;
+      presentPaths.add(task.file.path);
+      collectRealPaths?.add(realPath(task.file.path));
+      if (task.prevFile && task.prevFile.role === "skip" && task.prevFile.signature === task.signature && !task.prevFile.unreadable) {
+        continue;
+      }
+      upsertFiles.push({
+        path: task.file.path, owner_id: null, role: "skip", thread: "", label: "",
+        tool: task.file.adapter.tool, scope, root_id: task.file.rootId, signature: task.signature,
+        mtime: task.file.stat.mtimeMs / 1000, cwd: "", unreadable: false,
       });
     }
-    this.locations = locations;
-    const present = new Set(entries.map(({ key }) => key));
-    for (const key of this.metadata.keys()) if (!present.has(key) && (archive || key.startsWith("live:"))) {
-      this.metadata.delete(key);
-      this.metadataState = "dirty";
+
+    const deleteFileIds: number[] = [];
+    for (const [path, prev] of existingFiles) {
+      if (!presentPaths.has(path)) deleteFileIds.push(prev.file_id);
     }
-    // Live-only refreshes skip the write: they run often and the costly archive entries are already on disk.
-    if (archive && this.metadataState === "dirty") this.saveMetadataCache();
-    return rows.sort(compareSessions);
+
+    return {
+      scope,
+      sessions,
+      historyEdges,
+      upsertFiles,
+      relocateFiles,
+      deleteFileIds,
+      unreadableDirs,
+      metaFtsUpdates,
+      kvUpdates,
+    };
   }
 
-  private metadataEntry(file: DiscoveredFile): MetadataEntry {
-    return { file, key: this.recordKey(file, ""),
-      signature: `${file.stat.ctimeMs}:${file.stat.mtimeMs}:${file.stat.size}:${file.adapter.metadataSignature(file.path)}` };
-  }
+  private async executeIndexTasks(
+    tasks: { adapter: Adapter; item: IndexFileItem }[],
+    toolOutTokenCap: number,
+  ): Promise<IndexBatchResult[]> {
+    if (!tasks.length) return [];
+    const results = new Array<IndexBatchResult>(tasks.length);
+    const groups = new Map<Adapter, { index: number; item: IndexFileItem }[]>();
+    tasks.forEach((task, index) => {
+      let g = groups.get(task.adapter);
+      if (!g) groups.set(task.adapter, g = []);
+      g.push({ index, item: task.item });
+    });
 
-  private cached(entry: MetadataEntry): Metadata | null {
-    const previous = this.metadata.get(entry.key);
-    if (previous?.signature === entry.signature) return previous.value;
-    return this.store(entry, parseMetadata(entry.file.adapter, entry.file.path));
-  }
-
-  private store({ key, signature }: MetadataEntry, value: Metadata | null): Metadata | null {
-    this.metadata.set(key, { signature, value });
-    this.metadataState = "dirty";
-    return value;
-  }
-
-  private async parseInline(entries: MetadataEntry[]): Promise<void> {
-    for (let start = 0; start < entries.length; start += PREFETCH_BATCH) {
-      const batch = entries.slice(start, start + PREFETCH_BATCH);
-      prefetched = await prefetch(batch.map(({ file }) => file.path));
-      try { for (const entry of batch) this.cached(entry); } finally { prefetched = undefined; }
-    }
-  }
-
-  /** Spreads a cold archive scan across cores; falls back to parsing inline if workers are unavailable. */
-  private async parseInWorkers(entries: MetadataEntry[]): Promise<void> {
-    const groups = new Map<Adapter, MetadataEntry[]>(), chunks: MetadataEntry[][] = [];
-    for (const entry of entries) {
-      const group = groups.get(entry.file.adapter);
-      if (group) group.push(entry); else groups.set(entry.file.adapter, [entry]);
-    }
-    for (const group of groups.values())
-      for (let start = 0; start < group.length; start += WORKER_JOB_SIZE) chunks.push(group.slice(start, start + WORKER_JOB_SIZE));
-    let results: (Metadata | null)[][];
-    try {
-      results = await runWorkers(chunks.map((chunk) => chunk[0]!.file.adapter.parseJob(chunk.map(({ file }) => file.path))));
-    } catch {
-      return this.parseInline(entries);
-    }
-    chunks.forEach((chunk, index) => chunk.forEach((entry, position) => {
-      const value = results[index]![position]!;
-      const { adapter, path } = entry.file;
-      if (value && adapter instanceof ClaudeAdapter) value.upstream_name = adapter.archiveTitle(path, value.id);
-      this.store(entry, value);
-    }));
-  }
-
-  private loadMetadataCache(): void {
-    this.metadataState = "clean";
-    try {
-      const value: unknown = JSON.parse(readFileSync(this.metadataFile, "utf8"));
-      if (!isRecord(value) || value.version !== metadataCacheVersion() || !Array.isArray(value.entries)) return;
-      for (const entry of value.entries) {
-        if (!Array.isArray(entry) || typeof entry[0] !== "string" || typeof entry[1] !== "string") continue;
-        const metadata: unknown = entry[2];
-        if (metadata === null || isRecord(metadata) && ["id", "cwd", "first_msg", "upstream_name", "model", "thinking_level"].every((field) => typeof metadata[field] === "string"))
-          this.metadata.set(entry[0], { signature: entry[1], value: metadata as Metadata | null });
+    const chunks: { adapter: Adapter; entries: { index: number; item: IndexFileItem }[] }[] = [];
+    for (const [adapter, list] of groups) {
+      for (let start = 0; start < list.length; start += WORKER_JOB_SIZE) {
+        chunks.push({ adapter, entries: list.slice(start, start + WORKER_JOB_SIZE) });
       }
-    } catch {}
-  }
+    }
 
-  private saveMetadataCache(): void {
-    try {
-      const entries = [...this.metadata].map(([key, { signature, value }]) => [key, signature, value]);
-      atomicWrite(this.metadataFile, JSON.stringify({ version: metadataCacheVersion(), entries }));
-      this.metadataState = "clean";
-    } catch {}
+    if (tasks.length >= WORKER_THRESHOLD) {
+      try {
+        const jobs = chunks.map((chunk) => chunk.adapter.indexJob(chunk.entries.map((e) => e.item), toolOutTokenCap));
+        const workerOut = await runIndexWorkers(jobs);
+        chunks.forEach((chunk, ci) => {
+          const out = workerOut[ci]!;
+          chunk.entries.forEach((entry, ei) => { results[entry.index] = out[ei]!; });
+        });
+        return results;
+      } catch {
+        // Fallback to inline execution if workers are unavailable.
+      }
+    }
+
+    for (const chunk of chunks) {
+      const paths = chunk.entries.filter((e) => e.item.parseMetadata).map((e) => e.item.path);
+      if (paths.length > 4) prefetched = await prefetch(paths);
+      try {
+        const out = runIndexBatch(chunk.adapter.indexJob(chunk.entries.map((e) => e.item), toolOutTokenCap));
+        chunk.entries.forEach((entry, ei) => { results[entry.index] = out[ei]!; });
+      } finally {
+        prefetched = undefined;
+      }
+    }
+    return results;
   }
 
   private loadMarks(): Marks {

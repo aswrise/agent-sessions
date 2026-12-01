@@ -175,30 +175,23 @@ describe("find recall property", () => {
         const touched = (file: GeneratedFile) => terms.some((term) => rawContains(file, term));
         const termsIn = (files: GeneratedFile[], placements: Placement[]) => new Set(terms.filter((term) =>
           files.some((file) => !file.unreadable && placements.some((placement) => file.placed.get(term)?.has(placement)))));
-        const expected = { results: [] as string[], orphan_files: 0, injected_only_files: 0, partial_files: 0, unclassified_files: 0, unreadable_files: 0, candidate_files: 0 };
+        const expected = { results: [] as string[], orphan_files: 0, unreadable_files: 0 };
         for (const owner of owners) {
-          if (!terms.every((term) => owner.threads.flat().some((file) => rawContains(file, term)))) continue;
-          const read = owner.threads.map((files) => files.filter(touched)).filter((files) => files.length);
-          const readable = read.filter((files) => !files.some((file) => file.unreadable));
-          const seen = termsIn(readable.flat(), ["projected"]), any = termsIn(readable.flat(), ["projected", "injected"]);
-          for (const files of read) {
-            expected.candidate_files += files.length;
-            if (!readable.includes(files)) expected.unreadable_files += files.length;
-            else if (seen.size === terms.length) { if (owner.orphan) expected.orphan_files += files.length; }
-            else if (any.size === terms.length) expected.injected_only_files += files.length;
-            else if (termsIn(files, ["projected"]).size) expected.partial_files += files.length;
-            else expected.unclassified_files += files.length;
+          const allFiles = owner.threads.flat();
+          for (const file of allFiles) {
+            if (file.unreadable) expected.unreadable_files++;
           }
-          if (seen.size === terms.length && !owner.orphan) expected.results.push(owner.id!);
+          const readable = allFiles.filter((file) => !file.unreadable);
+          const seen = termsIn(readable, ["projected"]);
+          if (seen.size === terms.length) {
+            if (owner.orphan) expected.orphan_files += readable.length;
+            else expected.results.push(owner.id!);
+          }
         }
         expect({
           results: results.map(({ id }) => id).sort(),
           orphan_files: coverage.orphan_files,
-          injected_only_files: coverage.injected_only_files,
-          partial_files: coverage.partial_files,
-          unclassified_files: coverage.unclassified_files,
           unreadable_files: coverage.unreadable_files,
-          candidate_files: coverage.candidate_files,
         }, label).toEqual({ ...expected, results: expected.results.sort() });
         for (const result of results) {
           const owner = owners.find(({ id }) => id === result.id)!;

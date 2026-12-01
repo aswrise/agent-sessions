@@ -98,19 +98,25 @@ describe("configured archive sources", () => {
     expect((await get("scope=all")).status).toBe(400);
   });
 
-  test("reuses persisted metadata in a new catalog and rescans when the cache comes from other code or is corrupt", async () => {
-    const f = setup(), a = join(f.root, "a"), cacheFile = join(f.dataDirectory, "metadata-cache.json");
+  test("reuses persisted SQLite index in a new catalog and rebuilds when code version changes or DB is corrupt", async () => {
+    const f = setup(), a = join(f.root, "a"), dbFile = join(f.dataDirectory, "search-index.sqlite");
     pi(join(a, "one.jsonl"), "one");
     f.configure([source("cp", a)]);
-    const fresh = () => new SessionCatalog({ home: f.home, dataDirectory: f.dataDirectory, sourcesFile: f.sourcesFile, codexPath: null }).list({ fresh: true });
+    const fresh = async () => {
+      const cat = new SessionCatalog({ home: f.home, dataDirectory: f.dataDirectory, sourcesFile: f.sourcesFile, codexPath: null });
+      try { return await cat.list({ fresh: true }); } finally { cat.close(); }
+    };
     expect((await f.catalog.list({ fresh: true }))[0]?.first_msg).toBe("first");
-    const cache = JSON.parse(readFileSync(cacheFile, "utf8"));
-    cache.entries[0][2].first_msg = "from cache";
-    writeFileSync(cacheFile, JSON.stringify(cache));
-    expect((await fresh())[0]?.first_msg).toBe("from cache");
-    writeFileSync(cacheFile, JSON.stringify({ ...cache, version: "older parser" }));
+    f.catalog.close();
+    const db = new Database(dbFile);
+    db.query("UPDATE sessions SET first_msg = 'from sqlite'").run();
+    db.close();
+    expect((await fresh())[0]?.first_msg).toBe("from sqlite");
+    const db2 = new Database(dbFile);
+    db2.query("UPDATE meta_kv SET value = 'older parser' WHERE key = 'code_version'").run();
+    db2.close();
     expect((await fresh())[0]?.first_msg).toBe("first");
-    writeFileSync(cacheFile, "{");
+    writeFileSync(dbFile, "not a sqlite file");
     expect((await fresh())[0]?.first_msg).toBe("first");
   });
 

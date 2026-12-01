@@ -5,8 +5,9 @@
   "type": "module",
   "packageManager": "bun@1.4.4",
   "scripts": {
+    "lint": "bun scripts/lint.ts",
     "test": "bun run test:backend && bun run test:ui",
-    "test:backend": "bun test tests/contracts.test.ts tests/models.test.ts tests/paths.test.ts tests/catalog.test.ts tests/sources.test.ts tests/http.test.ts tests/cli.test.ts tests/lifecycle.test.ts tests/recall.test.ts",
+    "test:backend": "bun test tests/lint.test.ts tests/contracts.test.ts tests/models.test.ts tests/paths.test.ts tests/catalog.test.ts tests/sources.test.ts tests/http.test.ts tests/cli.test.ts tests/lifecycle.test.ts tests/recall.test.ts tests/searchIndex.test.ts tests/invariants.property.test.ts",
     "test:ui": "vitest run",
     "typecheck": "vue-tsc --noEmit",
     "build:ui": "vite build",

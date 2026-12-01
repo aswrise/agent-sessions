@@ -6,7 +6,6 @@ type Ranked = { hit: SearchHit; terms: number };
 
 /** A thread file's hits: counts by kind, which terms readable and injected events hold, and its best few hits. */
 export type Tally = { counts: Record<EventKind, number>; hits: number; seen: Set<number>; injected: Set<number>; best: Ranked[] };
-export type Verdict = "match" | "injected_only" | "partial" | "unclassified" | "unreadable";
 
 const BEST = 3;
 const KIND_RANK: Record<EventKind, number> = { user: 1, assistant: 2, thinking: 3, tool_call: 4, tool_output: 5 };
@@ -19,11 +18,6 @@ export function parseTerms(raw: string[]): Term[] {
     seen.add(lower);
     return true;
   }).map((text) => ({ text, lower: text.toLowerCase() }));
-}
-
-/** The term as written and as it appears inside a JSON string; ripgrep cannot match a raw line break. */
-export function rgPatterns(term: Term): string[] {
-  return [...new Set([term.text, JSON.stringify(term.text).slice(1, -1)])].filter((pattern) => !/[\r\n]/.test(pattern));
 }
 
 export function matchedTerms(text: string, terms: Term[]): number[] {
@@ -90,18 +84,6 @@ export function tally(events: RawEvent[], terms: Term[], thread: string): Tally 
     result.best = top([...result.best, { hit: { kind: event.kind, thread, ordinal, ...(event.tool ? { tool: event.tool } : {}), snippet: snippet(event.text, terms, event.kind) }, terms: matched.length }]);
   });
   return result;
-}
-
-/**
- * Assigns each candidate file of one owner (a row or an orphan child) to its coverage bucket.
- * `files[i]` is that file's tally, or undefined when it could not be read.
- */
-export function verdicts(termCount: number, metaSeen: Set<number>, files: (Tally | undefined)[]): Verdict[] {
-  const seen = new Set(metaSeen), all = new Set(metaSeen);
-  for (const file of files) for (const index of [...file?.seen ?? []]) { seen.add(index); all.add(index); }
-  for (const file of files) for (const index of file?.injected ?? []) all.add(index);
-  const outcome = seen.size === termCount ? "match" : all.size === termCount ? "injected_only" : undefined;
-  return files.map((file) => !file ? "unreadable" : outcome ?? (file.seen.size ? "partial" : "unclassified"));
 }
 
 export function summarize(meta: ReturnType<typeof metaHits>, main: Tally | undefined, threads: { thread: string; label: string; tally: Tally }[]): MatchSummary {

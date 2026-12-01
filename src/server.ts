@@ -3,7 +3,7 @@ import { extname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import MarkdownIt from "markdown-it";
 import { CatalogError, SessionCatalog } from "./catalog.ts";
-import { parseDashboardSettings, isStatus, type MarkPatch, type SearchEnvelope } from "./contracts.ts";
+import { parseDashboardSettings, isStatus, isTool, type MarkPatch, type SearchEnvelope, type Tool } from "./contracts.ts";
 import { withResumeCommand } from "./resume.ts";
 import { homeDirectory } from "./paths.ts";
 
@@ -79,9 +79,33 @@ export function startServer(options: ServerOptions): Bun.Server<undefined> {
         if (request.method === "GET" && url.pathname === "/api/search") {
           const query = url.searchParams.get("q")?.trim();
           if (!query) throw new RequestError(400, "缺少 q");
-          const rawLimit = url.searchParams.get("limit"), limit = rawLimit === null ? Number.MAX_SAFE_INTEGER : Number(rawLimit);
+          const DEFAULT_SEARCH_LIMIT = 50;
+          const rawLimit = url.searchParams.get("limit"), limit = rawLimit === null ? DEFAULT_SEARCH_LIMIT : Number(rawLimit);
           if (!Number.isSafeInteger(limit) || limit < 1) throw new RequestError(400, "limit 必须是正整数");
-          const result = await catalog.find({ terms: [query] }, limit);
+          const rawOffset = url.searchParams.get("offset"), offset = rawOffset === null ? 0 : Number(rawOffset);
+          if (!Number.isSafeInteger(offset) || offset < 0) throw new RequestError(400, "offset 必须是非负整数");
+          const rawTool = url.searchParams.get("tool")?.trim();
+          let tools: Tool[] | undefined;
+          if (rawTool) {
+            tools = rawTool.split(",").map((item) => {
+              const t = item.trim();
+              if (!isTool(t)) throw new RequestError(400, `未知工具: ${t}`);
+              return t;
+            });
+          }
+          const cwd = url.searchParams.get("cwd")?.trim() || undefined;
+          const rawSince = url.searchParams.get("since"), since = rawSince === null ? undefined : Number(rawSince);
+          if (since !== undefined && !Number.isFinite(since)) throw new RequestError(400, "since 必须是数字");
+          const rawUntil = url.searchParams.get("until"), until = rawUntil === null ? undefined : Number(rawUntil);
+          if (until !== undefined && !Number.isFinite(until)) throw new RequestError(400, "until 必须是数字");
+          const result = await catalog.find({
+            terms: [query],
+            ...(offset ? { offset } : {}),
+            ...(tools ? { tools } : {}),
+            ...(cwd ? { cwd } : {}),
+            ...(since !== undefined ? { since } : {}),
+            ...(until !== undefined ? { until } : {}),
+          }, limit);
           const envelope: SearchEnvelope = { ...result, results: result.results.map((session) => withResumeCommand(session, platform)) };
           return json(envelope);
         }
