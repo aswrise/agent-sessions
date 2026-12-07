@@ -257,13 +257,19 @@ CREATE VIRTUAL TABLE fts_tool_out USING fts5(
   content='', contentless_delete=1, detail=none,
   tokenize='unicode61'
 );
+
+CREATE TABLE IF NOT EXISTS file_events_cache (
+  file_id    INTEGER PRIMARY KEY,
+  signature  TEXT NOT NULL,
+  events_zst BLOB NOT NULL
+);
 `;
 
 function configurePragmas(db: Database): void {
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA synchronous = NORMAL;");
-  db.exec("PRAGMA mmap_size = 268435456;");
-  db.exec("PRAGMA cache_size = -32000;");
+  db.exec("PRAGMA mmap_size = 0;");
+  db.exec("PRAGMA cache_size = -4000;");
   db.exec("PRAGMA temp_store = MEMORY;");
   db.exec("PRAGMA busy_timeout = 5000;");
 }
@@ -352,6 +358,14 @@ export class SearchIndex {
   private hardLimitBytes: number;
   private targetAfterEvictBytes: number;
   private db: Database | undefined;
+  private writeGen = 0;
+  private snapshot: {
+    dataVersion: number;
+    writeGen: number;
+    sessions: { rowid: number; session: StoredSession }[];
+    files: StoredFileRow[];
+    historyEdges: { owner_id: string; segment_path: string }[];
+  } | undefined;
 
   constructor(options: SearchIndexOptions) {
     this.dbPath = join(options.dataDirectory, "search-index.sqlite");
@@ -361,7 +375,26 @@ export class SearchIndex {
     this.targetAfterEvictBytes = options.targetAfterEvictBytes ?? Math.min(TARGET_AFTER_EVICT_BYTES, Math.floor(this.hardLimitBytes * 0.85));
   }
 
+  private invalidateSnapshot(): void {
+    this.writeGen++;
+    this.snapshot = undefined;
+  }
+
+  private loadSnapshot(db: Database) {
+    const dv = (db.query("PRAGMA data_version").get() as { data_version: number } | null)?.data_version ?? 0;
+    if (this.snapshot && this.snapshot.dataVersion === dv && this.snapshot.writeGen === this.writeGen) {
+      return this.snapshot;
+    }
+    const sessionRows = db.query("SELECT session_rowid, * FROM sessions").all() as Record<string, unknown>[];
+    const sessions = sessionRows.map((row) => ({ rowid: Number(row.session_rowid), session: rowToStoredSession(row) }));
+    const files = db.query("SELECT * FROM files").all() as StoredFileRow[];
+    const historyEdges = db.query("SELECT owner_id, segment_path FROM session_history").all() as { owner_id: string; segment_path: string }[];
+    this.snapshot = { dataVersion: dv, writeGen: this.writeGen, sessions, files, historyEdges };
+    return this.snapshot;
+  }
+
   close(): void {
+    this.invalidateSnapshot();
     if (this.db) {
       try { this.db.close(); } catch {}
       this.db = undefined;
@@ -404,6 +437,13 @@ export class SearchIndex {
     if (this.db) return this.db;
     const db = new Database(this.dbPath);
     configurePragmas(db);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS file_events_cache (
+        file_id    INTEGER PRIMARY KEY,
+        signature  TEXT NOT NULL,
+        events_zst BLOB NOT NULL
+      );
+    `);
     this.db = db;
     return db;
   }
@@ -586,6 +626,23 @@ export class SearchIndex {
     return db.query("SELECT * FROM files WHERE owner_id = ? AND role = 'child' ORDER BY path ASC").all(ownerId) as StoredFileRow[];
   }
 
+  getHistoryByScope(scope: "live" | "archive"): Map<string, string[]> {
+    const db = this.ensureDb();
+    const rows = db.query(`
+      SELECT h.owner_id, h.segment_path
+      FROM session_history h
+      JOIN sessions s ON s.id = h.owner_id
+      WHERE s.source_kind = ?
+    `).all(scope) as { owner_id: string; segment_path: string }[];
+    const map = new Map<string, string[]>();
+    for (const row of rows) {
+      let list = map.get(row.owner_id);
+      if (!list) map.set(row.owner_id, list = []);
+      list.push(row.segment_path);
+    }
+    return map;
+  }
+
   /** Applies an incremental diff for one scope inside a single short transaction, skipping no-op writes. */
   applyScopeSync(payload: ScopeSyncPayload): void {
     const db = this.ensureDb();
@@ -644,6 +701,7 @@ export class SearchIndex {
     const insertHistory = db.prepare("INSERT OR IGNORE INTO session_history(owner_id, segment_path) VALUES (?, ?)");
 
     const deleteFile = db.prepare("DELETE FROM files WHERE file_id = ?");
+    const deleteEventsCache = db.prepare("DELETE FROM file_events_cache WHERE file_id = ?");
     const deleteDialogFts = db.prepare("DELETE FROM fts_dialog WHERE rowid = ?");
     const deleteToolOutFts = db.prepare("DELETE FROM fts_tool_out WHERE rowid = ?");
     const findFileId = db.prepare("SELECT file_id FROM files WHERE path = ?");
@@ -701,6 +759,7 @@ export class SearchIndex {
       for (const fileId of payload.deleteFileIds) {
         deleteDialogFts.run(fileId);
         deleteToolOutFts.run(fileId);
+        deleteEventsCache.run(fileId);
         deleteFile.run(fileId);
       }
       // 6. Relocate unchanged files whose owner/role/label/cwd changed
@@ -715,6 +774,7 @@ export class SearchIndex {
           fileId = existing.file_id;
           deleteDialogFts.run(fileId);
           deleteToolOutFts.run(fileId);
+          deleteEventsCache.run(fileId);
           updateFile.run(
             f.owner_id, f.role, f.thread, f.label, f.tool, f.scope, f.root_id,
             f.signature, f.mtime, f.cwd, f.unreadable ? 1 : 0, fileId,
@@ -744,6 +804,7 @@ export class SearchIndex {
       for (const [k, v] of Object.entries(payload.kvUpdates)) insertKv.run(k, v);
     })();
 
+    this.invalidateSnapshot();
     if (payload.upsertFiles.length > 0 || payload.deleteFileIds.length > 0) {
       this.enforceBudget();
     }
@@ -782,6 +843,25 @@ export class SearchIndex {
         db.query("INSERT INTO fts_meta(rowid, meta_tier1, meta_other) VALUES (?, ?, ?)").run(row.session_rowid, metaFts.tier1, metaFts.other);
       }
     })();
+    this.invalidateSnapshot();
+  }
+
+  getCachedFileEvents(path: string, signature: string): Uint8Array | null {
+    const db = this.ensureDb();
+    const row = db.query(`
+      SELECT c.events_zst
+      FROM file_events_cache c
+      JOIN files f ON f.file_id = c.file_id
+      WHERE f.path = ? AND c.signature = ?
+    `).get(path, signature) as { events_zst: Uint8Array } | null;
+    return row ? row.events_zst : null;
+  }
+
+  putCachedFileEvents(path: string, signature: string, eventsZst: Uint8Array): void {
+    const db = this.ensureDb();
+    const row = db.query("SELECT file_id FROM files WHERE path = ?").get(path) as { file_id: number } | null;
+    if (!row) return;
+    db.query("INSERT OR REPLACE INTO file_events_cache(file_id, signature, events_zst) VALUES (?, ?, ?)").run(row.file_id, signature, eventsZst);
   }
 
   private totalDiskBytes(): { dbBytes: number; walBytes: number } {
@@ -808,6 +888,7 @@ export class SearchIndex {
     let { dbBytes, walBytes } = this.totalDiskBytes();
     if (dbBytes + walBytes <= this.softLimitBytes) return;
 
+    db.exec("DELETE FROM file_events_cache;");
     this.optimize();
     ({ dbBytes, walBytes } = this.totalDiskBytes());
     if (dbBytes + walBytes <= this.hardLimitBytes) return;
@@ -885,50 +966,32 @@ export class SearchIndex {
     };
     if (!compiled.length) return empty;
 
-    // 1. Filter eligible sessions using SQLite B-Tree indexes
-    const sessionClauses: string[] = [];
-    const sessionParams: (string | number)[] = [];
-    if (filters.since !== undefined) { sessionClauses.push("mtime >= ?"); sessionParams.push(filters.since); }
-    if (filters.until !== undefined) { sessionClauses.push("birth <= ?"); sessionParams.push(filters.until); }
-    if (filters.tools?.length) {
-      sessionClauses.push(`tool IN (${filters.tools.map(() => "?").join(",")})`);
-      sessionParams.push(...filters.tools);
-    }
-    if (filters.cwd) {
-      const prefix = filters.cwd.endsWith(sep) ? filters.cwd : filters.cwd + sep;
-      sessionClauses.push("(cwd = ? OR cwd LIKE ?)");
-      sessionParams.push(filters.cwd, `${prefix}%`);
-    }
-    if (filters.exclude?.length) {
-      sessionClauses.push(`id NOT IN (${filters.exclude.map(() => "?").join(",")})`);
-      sessionParams.push(...filters.exclude);
-    }
-    const sessionWhere = sessionClauses.length ? `WHERE ${sessionClauses.join(" AND ")}` : "";
-    const sessionRows = db.query(`SELECT session_rowid, * FROM sessions ${sessionWhere}`).all(...sessionParams) as Record<string, unknown>[];
-
-    const sessionsById = new Map<string, StoredSession>();
-    const sessionIdByRowId = new Map<number, string>();
-    for (const row of sessionRows) {
-      const s = rowToStoredSession(row);
-      sessionsById.set(s.id, s);
-      sessionIdByRowId.set(Number(row.session_rowid), s.id);
-    }
-
-    // 2. Load scoped files (owned by eligible sessions + eligible orphans + tool-scoped unreadable files)
+    // 1. Filter eligible sessions from cached metadata snapshot (guarded by PRAGMA data_version)
+    const snap = this.loadSnapshot(db);
+    const excludeSet = filters.exclude?.length ? new Set(filters.exclude) : null;
     const toolAllowed = (tool: Tool) => !filters.tools?.length || filters.tools.includes(tool);
-    const inOrphanRange = (mtime: number) =>
-      (filters.since === undefined || mtime >= filters.since) && (filters.until === undefined || mtime <= filters.until);
     const cwdPrefix = filters.cwd ? (filters.cwd.endsWith(sep) ? filters.cwd : filters.cwd + sep) : "";
     const underCwd = (cwd: string) => !filters.cwd || cwd === filters.cwd || cwd.startsWith(cwdPrefix);
 
-    const allFiles = (filters.tools?.length
-      ? db.query(`SELECT * FROM files WHERE tool IN (${filters.tools.map(() => "?").join(",")})`).all(...filters.tools)
-      : db.query("SELECT * FROM files").all()) as StoredFileRow[];
+    const sessionsById = new Map<string, StoredSession>();
+    const sessionIdByRowId = new Map<number, string>();
+    for (const { rowid, session: s } of snap.sessions) {
+      if (filters.since !== undefined && s.mtime < filters.since) continue;
+      if (filters.until !== undefined && s.birth > filters.until) continue;
+      if (!toolAllowed(s.tool)) continue;
+      if (!underCwd(s.cwd)) continue;
+      if (excludeSet?.has(s.id)) continue;
+      sessionsById.set(s.id, s);
+      sessionIdByRowId.set(rowid, s.id);
+    }
 
-    const historyEdges = db.query("SELECT owner_id, segment_path FROM session_history").all() as { owner_id: string; segment_path: string }[];
+    // 2. Scope files (owned by eligible sessions + eligible orphans + tool-scoped unreadable files)
+    const inOrphanRange = (mtime: number) =>
+      (filters.since === undefined || mtime >= filters.since) && (filters.until === undefined || mtime <= filters.until);
+
     const historyOwnersByPath = new Map<string, string[]>();
     const historyPathsByOwner = new Map<string, string[]>();
-    for (const edge of historyEdges) {
+    for (const edge of snap.historyEdges) {
       if (!sessionsById.has(edge.owner_id)) continue;
       let owners = historyOwnersByPath.get(edge.segment_path);
       if (!owners) historyOwnersByPath.set(edge.segment_path, owners = []);
@@ -944,8 +1007,9 @@ export class SearchIndex {
     const unreadableSet = new Set<string>();
     let evictedToolOutCount = 0;
 
-    for (const f of allFiles) {
+    for (const f of snap.files) {
       if (f.role === "skip") continue;
+      if (!toolAllowed(f.tool)) continue;
       filesByPath.set(f.path, f);
       const owned = f.owner_id !== null && sessionsById.has(f.owner_id);
       const historyOwned = historyOwnersByPath.has(f.path);

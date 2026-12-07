@@ -72,17 +72,23 @@ function top(hits: Ranked[]): Ranked[] {
   return keyed.slice(0, BEST).map(({ ranked }) => ranked);
 }
 
+export function createTally(): Tally {
+  return { counts: { user: 0, assistant: 0, thinking: 0, tool_call: 0, tool_output: 0 }, hits: 0, seen: new Set(), injected: new Set(), best: [] };
+}
+
+export function feedTally(result: Tally, event: RawEvent, ordinal: number, terms: Term[], thread: string): void {
+  const matched = matchedTerms(event.text, terms);
+  if (!matched.length) return;
+  if (event.injected) { matched.forEach((index) => result.injected.add(index)); return; }
+  matched.forEach((index) => result.seen.add(index));
+  result.counts[event.kind]++;
+  result.hits++;
+  result.best = top([...result.best, { hit: { kind: event.kind, thread, ordinal, ...(event.tool ? { tool: event.tool } : {}), snippet: snippet(event.text, terms, event.kind) }, terms: matched.length }]);
+}
+
 export function tally(events: RawEvent[], terms: Term[], thread: string): Tally {
-  const result: Tally = { counts: { user: 0, assistant: 0, thinking: 0, tool_call: 0, tool_output: 0 }, hits: 0, seen: new Set(), injected: new Set(), best: [] };
-  events.forEach((event, ordinal) => {
-    const matched = matchedTerms(event.text, terms);
-    if (!matched.length) return;
-    if (event.injected) { matched.forEach((index) => result.injected.add(index)); return; }
-    matched.forEach((index) => result.seen.add(index));
-    result.counts[event.kind]++;
-    result.hits++;
-    result.best = top([...result.best, { hit: { kind: event.kind, thread, ordinal, ...(event.tool ? { tool: event.tool } : {}), snippet: snippet(event.text, terms, event.kind) }, terms: matched.length }]);
-  });
+  const result = createTally();
+  events.forEach((event, ordinal) => feedTally(result, event, ordinal, terms, thread));
   return result;
 }
 

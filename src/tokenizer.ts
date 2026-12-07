@@ -31,20 +31,19 @@ function splitCamel(segment: string): string[] {
   return split.length > 1 ? split.filter((word) => word.length >= 2) : [];
 }
 
+export interface StreamTokenizer {
+  feed(text: string): void;
+  finish(): string;
+}
+
 /**
- * Pre-tokenizes mixed CJK + code text for SQLite FTS5 `unicode61`:
- * - CJK runs: overlapping 2-grams (single char kept as-is)
- * - ASCII/code runs: lowercased full token + camelCase subwords (>= 2 chars)
- * All emitted tokens contain only `[a-z0-9\u4e00-\u9fff]+`.
+ * Incremental tokenizer for SQLite FTS5 `unicode61` that processes text chunk-by-chunk
+ * without concatenating an entire session's raw text into one string.
  */
-export function tokenizeText(text: string, opts: TokenizeOptions = {}): string {
-  if (!text) return "";
+export function createTokenizer(opts: TokenizeOptions = {}): StreamTokenizer {
   const maxFreq = opts.maxFreq ?? 0;
   const maxTokenLen = opts.maxTokenLen ?? MAX_TOKEN_LEN;
   const maxUnique = opts.maxUnique ?? 0;
-  const matches = text.match(RUN_RE);
-  if (!matches) return "";
-
   const out: string[] = [];
   const freq = maxFreq > 0 || maxUnique > 0 ? new Map<string, number>() : null;
 
@@ -63,22 +62,45 @@ export function tokenizeText(text: string, opts: TokenizeOptions = {}): string {
     out.push(token);
   };
 
-  for (const run of matches) {
-    if (run.charCodeAt(0) >= 0x4e00) {
-      if (run.length === 1) {
-        emit(run);
-        continue;
+  return {
+    feed(text: string): void {
+      if (!text) return;
+      if (maxUnique > 0 && freq && freq.size >= maxUnique && maxFreq === 1) return;
+      const matches = text.match(RUN_RE);
+      if (!matches) return;
+      for (const run of matches) {
+        if (run.charCodeAt(0) >= 0x4e00) {
+          if (run.length === 1) {
+            emit(run);
+            continue;
+          }
+          for (let i = 0; i < run.length - 1; i++) emit(run.slice(i, i + 2));
+        } else {
+          const lower = run.toLowerCase();
+          emit(lower);
+          for (const word of splitCamel(run)) {
+            if (word !== lower) emit(word);
+          }
+        }
       }
-      for (let i = 0; i < run.length - 1; i++) emit(run.slice(i, i + 2));
-    } else {
-      const lower = run.toLowerCase();
-      emit(lower);
-      for (const word of splitCamel(run)) {
-        if (word !== lower) emit(word);
-      }
-    }
-  }
-  return out.join(" ");
+    },
+    finish(): string {
+      return out.join(" ");
+    },
+  };
+}
+
+/**
+ * Pre-tokenizes mixed CJK + code text for SQLite FTS5 `unicode61`:
+ * - CJK runs: overlapping 2-grams (single char kept as-is)
+ * - ASCII/code runs: lowercased full token + camelCase subwords (>= 2 chars)
+ * All emitted tokens contain only `[a-z0-9\u4e00-\u9fff]+`.
+ */
+export function tokenizeText(text: string, opts: TokenizeOptions = {}): string {
+  if (!text) return "";
+  const tok = createTokenizer(opts);
+  tok.feed(text);
+  return tok.finish();
 }
 
 /**

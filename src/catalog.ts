@@ -5,6 +5,7 @@ import {
   closeSync,
   copyFileSync,
   existsSync,
+  fstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -27,7 +28,7 @@ import { homeDirectory, readText, userDataDirectory } from "./paths.ts";
 import { archiveAction } from "./resume.ts";
 import { readSources, realContained, realPath, withRealpathMemo, type ArchiveSource } from "./sources.ts";
 import { sourceCopy } from "./sourceCopy.ts";
-import { clip, matchedTerms, mergeWindows, metaHits, parseTerms, summarize, tally, type Tally, type Term } from "./search.ts";
+import { clip, createTally, feedTally, matchedTerms, mergeWindows, metaHits, parseTerms, summarize, type Tally, type Term } from "./search.ts";
 import {
   buildMetaFtsInput,
   SearchIndex,
@@ -40,7 +41,7 @@ import {
   type StoredSession,
   type UnreadableDirRow,
 } from "./searchIndex.ts";
-import { tokenizeText } from "./tokenizer.ts";
+import { createTokenizer, tokenizeText } from "./tokenizer.ts";
 
 const MIN_SIZE = 2048;
 const MAX_HEAD_LINES = 400;
@@ -140,6 +141,8 @@ export interface CatalogOptions {
   /** Optional storage guardrail overrides (primarily for testing). */
   softLimitBytes?: number;
   hardLimitBytes?: number;
+  /** Skip redundant disk scans when a sync completed within this many ms (used by resident CLI daemon). */
+  syncCooldownMs?: number;
 }
 
 export interface SessionQuery {
@@ -169,8 +172,113 @@ const CONTEXT_CHARS = 120;
 
 /** Reads a Session file; an I/O failure becomes CatalogError("unreadable") so search can count the file instead of failing. */
 function readSession(path: string): Buffer {
-  try { const data = readFileSync(path); return path.endsWith(".zst") ? Buffer.from(Bun.zstdDecompressSync(data)) : data; }
-  catch (error) { throw new CatalogError("unreadable", `${path}: ${error instanceof Error ? error.message : String(error)}`); }
+  try {
+    const data = readFileSync(path);
+    if (!path.endsWith(".zst")) return data;
+    const raw = Bun.zstdDecompressSync(data);
+    return Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+  } catch (error) {
+    throw new CatalogError("unreadable", `${path}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+const STREAM_CHUNK = 65_536;
+const GC_BYTE_INTERVAL = 4 * 1024 * 1024;
+let streamedBytesSinceGc = 0;
+
+function accountStreamedBytes(bytes: number): void {
+  streamedBytesSinceGc += bytes;
+  if (streamedBytesSinceGc >= GC_BYTE_INTERVAL) {
+    streamedBytesSinceGc = 0;
+    Bun.gc(true);
+  }
+}
+
+/** Streams lines of a plain or .zst session file in fixed 64 KB chunks without materializing the full text or line array. Return false from onLine to stop early. */
+function forEachLine(path: string, onLine: (line: string) => boolean | void, endByteOffset?: number): void {
+  if (path.endsWith(".zst")) {
+    const data = readSession(path);
+    if (endByteOffset !== undefined && (endByteOffset > data.length || (endByteOffset > 0 && data[endByteOffset - 1] !== 10))) {
+      throw new CatalogError("invalid", `Codex 会话历史边界超出文件或不完整: ${path}`);
+    }
+    const limit = endByteOffset ?? data.length;
+    let start = 0;
+    while (start < limit) {
+      const nl = data.indexOf(10, start);
+      const end = nl < 0 || nl >= limit ? limit : nl;
+      const lineEnd = end > start && data[end - 1] === 13 ? end - 1 : end;
+      if (onLine(data.subarray(start, lineEnd).toString("utf8")) === false) return;
+      const consumed = (nl < 0 || nl >= limit ? limit : nl + 1) - start;
+      accountStreamedBytes(consumed);
+      if (nl < 0 || nl >= limit) break;
+      start = nl + 1;
+    }
+    return;
+  }
+
+  let fd: number;
+  try {
+    fd = openSync(path, "r");
+  } catch (error) {
+    throw new CatalogError("unreadable", `${path}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  try {
+    if (endByteOffset !== undefined) {
+      const size = fstatSync(fd).size;
+      if (endByteOffset > size) throw new CatalogError("invalid", `Codex 会话历史边界超出文件或不完整: ${path}`);
+      if (endByteOffset > 0) {
+        const probe = Buffer.allocUnsafe(1);
+        if (readSync(fd, probe, 0, 1, endByteOffset - 1) !== 1 || probe[0] !== 10) {
+          throw new CatalogError("invalid", `Codex 会话历史边界超出文件或不完整: ${path}`);
+        }
+      }
+    }
+    const chunk = Buffer.allocUnsafe(STREAM_CHUNK);
+    const maxBytes = endByteOffset ?? Number.MAX_SAFE_INTEGER;
+    let position = 0;
+    let pendingChunks: Buffer[] = [];
+    while (position < maxBytes) {
+      const toRead = Math.min(STREAM_CHUNK, maxBytes - position);
+      let bytesRead: number;
+      try {
+        bytesRead = readSync(fd, chunk, 0, toRead, position);
+      } catch (error) {
+        throw new CatalogError("unreadable", `${path}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      if (bytesRead <= 0) break;
+      position += bytesRead;
+      const slice = chunk.subarray(0, bytesRead);
+      let lineStart = 0;
+      let nl = slice.indexOf(10, lineStart);
+      while (nl >= 0) {
+        let line: string;
+        if (pendingChunks.length > 0) {
+          pendingChunks.push(slice.subarray(0, nl));
+          const full = Buffer.concat(pendingChunks);
+          pendingChunks = [];
+          const lineEnd = full.length > 0 && full[full.length - 1] === 13 ? full.length - 1 : full.length;
+          line = full.subarray(0, lineEnd).toString("utf8");
+        } else {
+          const lineEnd = nl > lineStart && slice[nl - 1] === 13 ? nl - 1 : nl;
+          line = slice.subarray(lineStart, lineEnd).toString("utf8");
+        }
+        if (onLine(line) === false) return;
+        lineStart = nl + 1;
+        nl = slice.indexOf(10, lineStart);
+      }
+      if (lineStart < bytesRead) {
+        pendingChunks.push(Buffer.from(slice.subarray(lineStart, bytesRead)));
+      }
+      accountStreamedBytes(bytesRead);
+    }
+    if (pendingChunks.length > 0) {
+      const full = pendingChunks.length === 1 ? pendingChunks[0]! : Buffer.concat(pendingChunks);
+      const lineEnd = full.length > 0 && full[full.length - 1] === 13 ? full.length - 1 : full.length;
+      onLine(full.subarray(0, lineEnd).toString("utf8"));
+    }
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** Files under `root` whose relative path parts pass `keep`; an unreadable directory is skipped and reported in `unreadable`. */
@@ -204,18 +312,25 @@ async function heads(paths: string[], length: number, unreadable: Unreadable[]):
   return result;
 }
 
-type Thread = { thread: string; label: string; events: RawEvent[] };
+type StreamThread = {
+  thread: string;
+  label: string;
+  eventCount: number;
+  hits: number[];
+  hitTerms: Map<number, number[]>;
+  stream: (onEvent: (event: RawEvent) => boolean | void) => void;
+};
 type Range = { thread: number; from: number; to: number; hits: number[] };
 
-function aroundRanges(threads: Thread[], hits: number[][], context: number): Range[] {
-  return threads.flatMap(({ events }, thread) => mergeWindows(hits[thread]!, context, events.length - 1).map((range) => ({ thread, ...range })));
+function aroundRanges(threads: StreamThread[], context: number): Range[] {
+  return threads.flatMap(({ hits, eventCount }, thread) => mergeWindows(hits, context, eventCount - 1).map((range) => ({ thread, ...range })));
 }
 
 /** Up to `limit` ranges in their original order, reserving the first range of each term so no term drops out. */
-function pickRanges(ranges: Range[], threads: Thread[], terms: Term[], limit: number): Range[] {
-  const termsOf = ranges.map(({ thread, hits }) => new Set(hits.flatMap((ordinal) => matchedTerms(threads[thread]!.events[ordinal]!.text, terms))));
+function pickRanges(ranges: Range[], threads: StreamThread[], termCount: number, limit: number): Range[] {
+  const termsOf = ranges.map(({ thread, hits }) => new Set(hits.flatMap((ordinal) => threads[thread]!.hitTerms.get(ordinal) ?? [])));
   const picked = new Set<number>();
-  for (let term = 0; term < terms.length && picked.size < limit; term++) {
+  for (let term = 0; term < termCount && picked.size < limit; term++) {
     const first = termsOf.findIndex((found) => found.has(term));
     if (first >= 0) picked.add(first);
   }
@@ -224,22 +339,36 @@ function pickRanges(ranges: Range[], threads: Thread[], terms: Term[], limit: nu
 }
 
 /** `at.thread` names a child thread by id or unique id prefix; omitted means main. */
-function atRange(threads: Thread[], at: { thread?: string; from: number; to: number }, context: number): Range {
+function atRange(threads: StreamThread[], at: { thread?: string; from: number; to: number }, context: number): Range {
   const name = at.thread ?? "main";
   const exact = threads.flatMap((item, position) => item.thread === name ? [position] : []);
   const matches = exact.length ? exact : threads.flatMap((item, position) => item.thread.startsWith(name) ? [position] : []);
   if (matches.length !== 1) throw new CatalogError("invalid", `找不到唯一的子线程: ${name}`);
-  const thread = matches[0]!, last = threads[thread]!.events.length - 1;
+  const thread = matches[0]!, last = threads[thread]!.eventCount - 1;
   if (!Number.isSafeInteger(at.from) || !Number.isSafeInteger(at.to) || at.from < 0 || at.to < at.from || at.from > last)
     throw new CatalogError("invalid", `序号超出范围 0-${last}: ${at.from}-${at.to}`);
   return { thread, from: Math.max(0, at.from - context), to: Math.min(last, at.to + context), hits: [] };
 }
 
-function renderWindow({ thread, label, events }: Thread, { from, to, hits }: Range, terms: Term[], chars: number): ExcerptWindow {
-  return { thread, label, from, to, hits, events: events.slice(from, to + 1).map((event, offset): SessionEvent => {
-    const limit = terms.length && !hits.includes(from + offset) ? Math.min(chars, CONTEXT_CHARS) : chars;
-    return { ordinal: from + offset, kind: event.kind, ...clip(event.text, terms, limit, event.kind), ...(event.tool ? { tool: event.tool } : {}), timestamp: event.timestamp };
-  }) };
+function renderStreamWindows(thread: StreamThread, ranges: Range[], terms: Term[], chars: number): Map<Range, ExcerptWindow> {
+  const buckets = new Map<Range, SessionEvent[]>();
+  for (const range of ranges) buckets.set(range, []);
+  const maxTo = ranges.reduce((max, r) => Math.max(max, r.to), -1);
+  let ordinal = 0;
+  thread.stream((event) => {
+    const current = ordinal++;
+    if (current > maxTo) return false;
+    for (const range of ranges) {
+      if (current < range.from || current > range.to) continue;
+      const limit = terms.length && !range.hits.includes(current) ? Math.min(chars, CONTEXT_CHARS) : chars;
+      buckets.get(range)!.push({ ordinal: current, kind: event.kind, ...clip(event.text, terms, limit, event.kind), ...(event.tool ? { tool: event.tool } : {}), timestamp: event.timestamp });
+    }
+  });
+  const output = new Map<Range, ExcerptWindow>();
+  for (const range of ranges) {
+    output.set(range, { thread: thread.thread, label: thread.label, from: range.from, to: range.to, hits: range.hits, events: buckets.get(range)! });
+  }
+  return output;
 }
 
 function historyBase(payload: Json | undefined): { history_base?: string } {
@@ -285,12 +414,16 @@ interface Adapter {
   project(record: Json): Projected[];
   /** A main thread file's ordered events; Codex joins history_base segments oldest first. */
   events(id: string, path?: string): RawEvent[];
+  /** Streams a main thread's ordered events without buffering the full file or RawEvent[]. */
+  streamEvents(id: string, path: string | undefined, onEvent: (event: RawEvent) => boolean | void): void;
   /** Events from a single main file without splicing Codex history_base segments (used for per-file FTS indexing). */
   singleFileEvents(path: string): RawEvent[];
   /** Older files a main thread file continues from (Codex history_base), newest first. */
   history(path: string): string[];
   /** A child thread file's ordered events, without main-file filters. */
   childEvents(file: ChildFile): RawEvent[];
+  /** Streams a child thread file's ordered events without buffering the full file or RawEvent[]. */
+  streamChildEvents(file: ChildFile, onEvent: (event: RawEvent) => boolean | void): void;
   /** Child thread files under this root with their direct parent's original id; not subject to MIN_SIZE. */
   children(knownFiles?: Map<string, StoredFileRow>): Promise<Children>;
   /** Display label of a child; may read a sidecar file, so callers ask only for children they show. */
@@ -406,7 +539,20 @@ type HeadLines = Iterable<string> & { next(): string | undefined };
 
 function withHeadLines<T>(path: string, limit: number, fn: (lines: HeadLines) => T): T {
   const gen = (function* (): Generator<string> {
-    if (path.endsWith(".zst")) return yield* readLines(path).slice(0, limit);
+    if (path.endsWith(".zst")) {
+      const data = readSession(path);
+      let start = 0, emitted = 0;
+      while (emitted < limit && start < data.length) {
+        const nl = data.indexOf(10, start);
+        const end = nl < 0 ? data.length : nl;
+        const lineEnd = end > start && data[end - 1] === 13 ? end - 1 : end;
+        yield data.subarray(start, lineEnd).toString("utf8");
+        emitted++;
+        if (nl < 0) break;
+        start = nl + 1;
+      }
+      return;
+    }
     let fd: number | undefined;
     const ahead = prefetched?.get(path);
     try {
@@ -651,38 +797,11 @@ export type IndexBatchResult = {
   unreadable?: boolean | undefined;
 };
 
-function eventsToTokens(events: RawEvent[], toolOutTokenCap: number): FileTokenPayload {
-  const user: string[] = [], assistant: string[] = [], thinking: string[] = [], toolCall: string[] = [], toolOut: string[] = [];
-  for (const event of events) {
-    if (event.injected) continue;
-    if (event.kind === "user") user.push(event.text);
-    else if (event.kind === "assistant") assistant.push(event.text);
-    else if (event.kind === "thinking") thinking.push(event.text);
-    else if (event.kind === "tool_call") toolCall.push(event.text);
-    else toolOut.push(event.text);
-  }
-  return {
-    user: tokenizeText(user.join("\n")),
-    assistant: tokenizeText(assistant.join("\n")),
-    thinking: tokenizeText(thinking.join("\n")),
-    toolCall: tokenizeText(toolCall.join("\n"), { maxFreq: 5 }),
-    toolOut: tokenizeText(toolOut.join("\n"), { maxFreq: 1, maxUnique: toolOutTokenCap }),
-  };
-}
-
-function extractClaudeTitle(text: string): { id: string; title: string } | undefined {
-  let id = "", custom = "", ai = "";
-  for (const line of text.split(/\r?\n/)) {
-    if (!line.includes("-title")) continue;
-    const record = parseRecord(line);
-    if (!record) continue;
-    const sid = stringValue(record.sessionId);
-    if (!sid) continue;
-    if (record.type === "custom-title" && record.customTitle) { id = sid; custom = stringValue(record.customTitle); }
-    else if (record.type === "ai-title" && record.aiTitle) { id ||= sid; ai = stringValue(record.aiTitle); }
-  }
-  const title = custom || ai;
-  return id && title ? { id, title } : undefined;
+function streamTally(stream: (onEvent: (event: RawEvent) => void) => void, terms: Term[], thread: string): Tally {
+  const result = createTally();
+  let ordinal = 0;
+  stream((event) => feedTally(result, event, ordinal++, terms, thread));
+  return result;
 }
 
 export function runIndexBatch(job: IndexBatchJob): IndexBatchResult[] {
@@ -701,33 +820,68 @@ export function runIndexBatch(job: IndexBatchJob): IndexBatchResult[] {
       }
       if (metadata === null) return { metadata: null };
     }
-    let text: string;
+
+    const userTok = createTokenizer();
+    const asstTok = createTokenizer();
+    const thinkTok = createTokenizer();
+    const callTok = createTokenizer({ maxFreq: 5 });
+    const outTok = createTokenizer({ maxFreq: 1, maxUnique: job.toolOutTokenCap });
+    const feedEvent = (event: RawEvent) => {
+      if (event.injected) return;
+      if (event.kind === "user") userTok.feed(event.text);
+      else if (event.kind === "assistant") asstTok.feed(event.text);
+      else if (event.kind === "thinking") thinkTok.feed(event.text);
+      else if (event.kind === "tool_call") callTok.feed(event.text);
+      else outTok.feed(event.text);
+    };
+
+    const collectClaudeTitle = job.tool === "claude" && item.role === "main";
+    let titleId = "", customTitle = "", aiTitle = "";
+    const keepMainClaude = item.role === "main" && job.tool === "claude";
+
     try {
-      text = readSession(item.path).toString("utf8");
+      if (item.role !== "main" && item.kind === "tool_result_file") {
+        forEachLine(item.path, (line) => outTok.feed(line));
+      } else {
+        forEachLine(item.path, (line) => {
+          if (collectClaudeTitle && line.includes("-title")) {
+            const rec = parseRecord(line);
+            const sid = rec ? stringValue(rec.sessionId) : "";
+            if (rec && sid) {
+              if (rec.type === "custom-title" && rec.customTitle) { titleId = sid; customTitle = stringValue(rec.customTitle); }
+              else if (rec.type === "ai-title" && rec.aiTitle) { titleId ||= sid; aiTitle = stringValue(rec.aiTitle); }
+            }
+          }
+          adapter.projectLine(line, feedEvent, keepMainClaude ? (record) => !record.isSidechain : undefined);
+        });
+      }
     } catch {
       return { metadata, unreadable: true };
     }
-    const claudeTitle = job.tool === "claude" && item.role === "main" ? extractClaudeTitle(text) : undefined;
-    let events: RawEvent[];
-    if (item.role !== "main" && item.kind === "tool_result_file") {
-      const lines = text.split(/\r?\n/);
-      if (lines.at(-1) === "") lines.pop();
-      events = lines.map((line) => ({ kind: "tool_output", text: line, timestamp: "" }));
-    } else if (item.role === "main" && job.tool === "claude") {
-      events = adapter.eventsFromText(text, (record) => !record.isSidechain);
-    } else {
-      events = adapter.eventsFromText(text);
-    }
+
+    const resolvedTitle = customTitle || aiTitle;
+    const claudeTitle = titleId && resolvedTitle ? { id: titleId, title: resolvedTitle } : undefined;
     if (claudeTitle && metadata && !metadata.upstream_name) {
       metadata.upstream_name = claudeTitle.title;
     }
-    return { metadata, tokens: eventsToTokens(events, job.toolOutTokenCap), claudeTitle };
+    return {
+      metadata,
+      tokens: {
+        user: userTok.finish(),
+        assistant: asstTok.finish(),
+        thinking: thinkTok.finish(),
+        toolCall: callTok.finish(),
+        toolOut: outTok.finish(),
+      },
+      claudeTitle,
+    };
   });
 }
 
 async function runIndexWorkers(jobs: IndexBatchJob[]): Promise<IndexBatchResult[][]> {
   const results: IndexBatchResult[][] = [];
-  const workers = Array.from({ length: Math.min(jobs.length, Math.max(1, navigator.hardwareConcurrency - 1)) },
+  const maxWorkers = Math.min(2, Math.max(1, navigator.hardwareConcurrency - 1));
+  const workers = Array.from({ length: Math.min(jobs.length, maxWorkers) },
     // A compiled binary embeds the worker under its source path, which import.meta.url does not resolve to.
     () => new Worker(import.meta.url.includes("/$bunfs/") ? "./src/indexWorker.ts" : new URL("./indexWorker.ts", import.meta.url)));
   let next = 0;
@@ -792,14 +946,25 @@ abstract class JsonlAdapter implements Adapter {
   /** Lines that cannot project to an event are skipped before JSON.parse. */
   protected projectable(_line: string): boolean { return true; }
 
+  projectLine(line: string, onEvent: (event: RawEvent) => boolean | void, keep?: (record: Json) => boolean): boolean {
+    if (!this.projectable(line)) return true;
+    const record = parseRecord(line);
+    if (!record || (keep && !keep(record))) return true;
+    const timestamp = stringValue(record.timestamp) || stringValue(record.created_at);
+    for (const event of this.project(record)) {
+      if (onEvent({ ...event, timestamp }) === false) return false;
+    }
+    return true;
+  }
+
+  protected streamEventsFromFile(path: string, onEvent: (event: RawEvent) => boolean | void, keep?: (record: Json) => boolean, endByteOffset?: number): void {
+    forEachLine(path, (line) => this.projectLine(line, onEvent, keep), endByteOffset);
+  }
+
   eventsFromText(text: string, keep: (record: Json) => boolean = () => true): RawEvent[] {
     const output: RawEvent[] = [];
     for (const line of text.split(/\r?\n/)) {
-      if (!this.projectable(line)) continue;
-      const record = parseRecord(line);
-      if (!record || !keep(record)) continue;
-      const timestamp = stringValue(record.timestamp) || stringValue(record.created_at);
-      for (const event of this.project(record)) output.push({ ...event, timestamp });
+      this.projectLine(line, (event) => { output.push(event); }, keep);
     }
     return output;
   }
@@ -815,15 +980,29 @@ abstract class JsonlAdapter implements Adapter {
   }
 
   events(id: string, path?: string): RawEvent[] {
-    return this.eventsOf(readSession(this.mainFile(id, path)).toString("utf8"));
+    const output: RawEvent[] = [];
+    this.streamEvents(id, path, (event) => { output.push(event); });
+    return output;
+  }
+
+  streamEvents(id: string, path: string | undefined, onEvent: (event: RawEvent) => boolean | void): void {
+    this.streamEventsFromFile(this.mainFile(id, path), onEvent);
   }
 
   singleFileEvents(path: string): RawEvent[] {
-    return this.eventsOf(readSession(path).toString("utf8"));
+    const output: RawEvent[] = [];
+    this.streamEventsFromFile(path, (event) => { output.push(event); });
+    return output;
   }
 
   childEvents(file: ChildFile): RawEvent[] {
-    return this.eventsOf(readSession(file.path).toString("utf8"));
+    const output: RawEvent[] = [];
+    this.streamChildEvents(file, (event) => { output.push(event); });
+    return output;
+  }
+
+  streamChildEvents(file: ChildFile, onEvent: (event: RawEvent) => boolean | void): void {
+    this.streamEventsFromFile(file.path, onEvent);
   }
 }
 
@@ -919,19 +1098,19 @@ class ClaudeAdapter extends JsonlAdapter {
   }
 
   // Subagent files are sidechain throughout; only a main file drops sidechain records.
-  override events(id: string, path?: string): RawEvent[] {
-    return this.eventsOf(readSession(this.mainFile(id, path)).toString("utf8"), (record) => !record.isSidechain);
+  override streamEvents(id: string, path: string | undefined, onEvent: (event: RawEvent) => boolean | void): void {
+    this.streamEventsFromFile(this.mainFile(id, path), onEvent, (record) => !record.isSidechain);
   }
 
   override singleFileEvents(path: string): RawEvent[] {
-    return this.eventsOf(readSession(path).toString("utf8"), (record) => !record.isSidechain);
+    const output: RawEvent[] = [];
+    this.streamEventsFromFile(path, (event) => { output.push(event); }, (record) => !record.isSidechain);
+    return output;
   }
 
-  override childEvents(file: ChildFile): RawEvent[] {
-    if (file.kind === "agent") return super.childEvents(file);
-    const lines = readSession(file.path).toString("utf8").split(/\r?\n/);
-    if (lines.at(-1) === "") lines.pop();
-    return lines.map((text) => ({ kind: "tool_output", text, timestamp: "" }));
+  override streamChildEvents(file: ChildFile, onEvent: (event: RawEvent) => boolean | void): void {
+    if (file.kind === "agent") { super.streamChildEvents(file, onEvent); return; }
+    forEachLine(file.path, (text) => onEvent({ kind: "tool_output", text, timestamp: "" }));
   }
 
   override async children(): Promise<Children> {
@@ -1283,13 +1462,14 @@ class CodexAdapter extends JsonlAdapter {
     return this.segments(path).slice(1).map((segment) => segment.path);
   }
 
-  override events(id: string, path?: string): RawEvent[] {
-    return this.segments(this.mainFile(id, path)).reverse().flatMap((part) => {
-      const data = readSession(part.path);
-      if (part.end !== undefined && (part.end > data.length || (part.end > 0 && data[part.end - 1] !== 10)))
-        throw new CatalogError("invalid", `Codex 会话历史边界超出文件或不完整: ${part.path}`);
-      return this.eventsOf(data.subarray(0, part.end).toString("utf8"));
-    });
+  override streamEvents(id: string, path: string | undefined, onEvent: (event: RawEvent) => boolean | void): void {
+    let stopped = false;
+    for (const part of this.segments(this.mainFile(id, path)).reverse()) {
+      if (stopped) break;
+      this.streamEventsFromFile(part.path, (event) => {
+        if (onEvent(event) === false) { stopped = true; return false; }
+      }, undefined, part.end);
+    }
   }
 
   async rename(id: string, name: string): Promise<void> {
@@ -1847,12 +2027,19 @@ export class SessionCatalog {
   private archiveRows: Session[] | undefined;
   /** Serializes syncs so concurrent requests share one SQLite write pass. */
   private scan: Promise<unknown> = Promise.resolve();
+  private syncCooldownMs: number;
+  private lastSyncAt = 0;
+  private lastSyncScope: "live" | "all" | "" = "";
+  private inFlightSync: { scope: "live" | "all"; forceArchive: boolean; promise: Promise<void> } | null = null;
+  private eventLru = new Map<string, { bytes: number; events: RawEvent[] }>();
+  private eventLruBytes = 0;
   private locations = new Map<string, Located>();
   private now: () => Date;
 
   constructor(options: CatalogOptions = {}) {
     const home = options.home ?? homeDirectory();
     const environment = options.environment ?? process.env;
+    this.syncCooldownMs = Math.max(0, options.syncCooldownMs ?? 0);
     const claude = join(home, ".claude", "projects");
     const codex = join(home, ".codex");
     const pi = join(home, ".pi", "agent", "sessions");
@@ -1889,7 +2076,117 @@ export class SessionCatalog {
   }
 
   close(): void {
+    this.eventLru.clear();
+    this.eventLruBytes = 0;
     this.searchIndex.close();
+  }
+
+  private putEventLru(key: string, events: RawEvent[], bytes: number): void {
+    if (this.syncCooldownMs <= 0) return;
+    const MAX_ENTRY = 6 * 1024 * 1024;
+    const MAX_TOTAL = 16 * 1024 * 1024;
+    if (bytes > MAX_ENTRY) return;
+    const prev = this.eventLru.get(key);
+    if (prev) {
+      this.eventLruBytes -= prev.bytes;
+      this.eventLru.delete(key);
+    }
+    while (this.eventLruBytes + bytes > MAX_TOTAL && this.eventLru.size > 0) {
+      const oldestKey = this.eventLru.keys().next().value!;
+      const oldest = this.eventLru.get(oldestKey)!;
+      this.eventLruBytes -= oldest.bytes;
+      this.eventLru.delete(oldestKey);
+    }
+    this.eventLru.set(key, { bytes, events });
+    this.eventLruBytes += bytes;
+  }
+
+  private getEventLru(key: string): RawEvent[] | undefined {
+    const hit = this.eventLru.get(key);
+    if (!hit) return undefined;
+    this.eventLru.delete(key);
+    this.eventLru.set(key, hit);
+    return hit.events;
+  }
+
+  private streamCachedEvents(
+    path: string,
+    allowDiskCache: boolean,
+    rawStream: (onEvent: (event: RawEvent) => boolean | void) => void,
+    onEvent: (event: RawEvent) => boolean | void,
+  ): void {
+    const sig = statSignature(path);
+    if (!sig) {
+      rawStream(onEvent);
+      return;
+    }
+    const key = `${path}|${sig}`;
+    const memHit = this.getEventLru(key);
+    if (memHit) {
+      for (const ev of memHit) {
+        if (onEvent(ev) === false) break;
+      }
+      return;
+    }
+    if (allowDiskCache) {
+      const zst = this.searchIndex.getCachedFileEvents(path, sig);
+      if (zst) {
+        try {
+          const raw = Bun.zstdDecompressSync(zst);
+          const text = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString("utf8");
+          const tuples = JSON.parse(text) as [EventKind, 0 | 1, string, string, string][];
+          const events: RawEvent[] = tuples.map(([kind, inj, tool, timestamp, body]) => ({
+            kind,
+            text: body,
+            timestamp,
+            ...(tool ? { tool } : {}),
+            ...(inj ? { injected: true } : {}),
+          }));
+          this.putEventLru(key, events, text.length);
+          for (const ev of events) {
+            if (onEvent(ev) === false) break;
+          }
+          return;
+        } catch {}
+      }
+    }
+
+    const shouldCollect = allowDiskCache || this.syncCooldownMs > 0;
+    if (!shouldCollect) {
+      rawStream(onEvent);
+      return;
+    }
+
+    const MAX_COLLECT_BYTES = 16 * 1024 * 1024;
+    const collected: RawEvent[] = [];
+    let collectedBytes = 0;
+    let abortedCollect = false;
+    let stoppedEarly = false;
+
+    rawStream((ev) => {
+      if (!abortedCollect) {
+        collectedBytes += ev.text.length + 32;
+        if (collectedBytes <= MAX_COLLECT_BYTES) collected.push(ev);
+        else { abortedCollect = true; collected.length = 0; }
+      }
+      if (onEvent(ev) === false) {
+        stoppedEarly = true;
+        return false;
+      }
+    });
+
+    if (!abortedCollect && !stoppedEarly) {
+      this.putEventLru(key, collected, collectedBytes);
+      if (allowDiskCache) {
+        try {
+          const tuples = collected.map((ev) => [ev.kind, ev.injected ? 1 : 0, ev.tool ?? "", ev.timestamp, ev.text]);
+          const zst = Bun.zstdCompressSync(Buffer.from(JSON.stringify(tuples)));
+          if (zst.length <= 2 * 1024 * 1024) {
+            this.searchIndex.putCachedFileEvents(path, sig, zst);
+          }
+        } catch {}
+      }
+    }
   }
 
   getSettings(): DashboardSettings {
@@ -2018,7 +2315,10 @@ export class SessionCatalog {
       let mainTally: Tally | undefined;
       if (mainMatched) {
         try {
-          mainTally = tally(location.adapter.events(location.originalId, location.path), terms, "main");
+          mainTally = streamTally((onEvent) => {
+            if (candidate.session.history_base) location.adapter.streamEvents(location.originalId, location.path, onEvent);
+            else this.streamCachedEvents(location.path, row.size_kb >= 1024, (cb) => location.adapter.streamEvents(location.originalId, location.path, cb), onEvent);
+          }, terms, "main");
           for (const idx of mainTally.seen) seen.add(idx);
         } catch (error) {
           if (error instanceof CatalogError) {
@@ -2038,7 +2338,7 @@ export class SessionCatalog {
           ? { kind: "tool_result_file", path: cf.path, thread: cf.thread, parentOriginalId: "" }
           : { kind: "agent", path: cf.path, thread: cf.thread };
         try {
-          const t = tally(adapter.childEvents(childSpec), terms, cf.thread);
+          const t = streamTally((onEvent) => this.streamCachedEvents(cf.path, false, (cb) => adapter.streamChildEvents(childSpec, cb), onEvent), terms, cf.thread);
           if (t.hits > 0 || t.seen.size > 0) {
             for (const idx of t.seen) seen.add(idx);
             childTallies.push({ thread: cf.thread, label: cf.label || adapter.label(childSpec), tally: t });
@@ -2066,7 +2366,7 @@ export class SessionCatalog {
         ? { kind: "tool_result_file", path: of.path, thread: of.thread, parentOriginalId: "" }
         : { kind: "agent", path: of.path, thread: of.thread };
       try {
-        const t = tally(adapter.childEvents(childSpec), terms, of.thread);
+        const t = streamTally((onEvent) => adapter.streamChildEvents(childSpec, onEvent), terms, of.thread);
         if (t.seen.size === terms.length) {
           coverage.orphan_files++;
           coverage.orphans.push({ path: of.path, label: of.label || adapter.label(childSpec), hits: t.hits });
@@ -2105,7 +2405,7 @@ export class SessionCatalog {
       const meta = metaHits(row, terms);
       let mainTally: Tally | undefined;
       try {
-        const t = tally(location.adapter.events(location.originalId, location.path), terms, "main");
+        const t = streamTally((onEvent) => location.adapter.streamEvents(location.originalId, location.path, onEvent), terms, "main");
         if (t.hits > 0) { mainTally = t; matchedFiles++; }
       } catch (error) {
         if (error instanceof CatalogError) {
@@ -2121,7 +2421,7 @@ export class SessionCatalog {
           ? { kind: "tool_result_file", path: cf.path, thread: cf.thread, parentOriginalId: "" }
           : { kind: "agent", path: cf.path, thread: cf.thread };
         try {
-          const t = tally(adapter.childEvents(childSpec), terms, cf.thread);
+          const t = streamTally((onEvent) => adapter.streamChildEvents(childSpec, onEvent), terms, cf.thread);
           if (t.hits > 0) {
             matchedFiles++;
             childTallies.push({ thread: cf.thread, label: cf.label || adapter.label(childSpec), tally: t });
@@ -2147,7 +2447,7 @@ export class SessionCatalog {
         ? { kind: "tool_result_file", path: of.path, thread: of.thread, parentOriginalId: "" }
         : { kind: "agent", path: of.path, thread: of.thread };
       try {
-        const t = tally(adapter.childEvents(childSpec), terms, of.thread);
+        const t = streamTally((onEvent) => adapter.streamChildEvents(childSpec, onEvent), terms, of.thread);
         if (t.seen.size === terms.length) {
           matchedFiles++;
           coverage.orphan_files++;
@@ -2171,8 +2471,36 @@ export class SessionCatalog {
   /** Windows of one Session's event streams (main thread, then child threads), so a reader never needs the whole Transcript. */
   async excerpt(id: string, spec: ExcerptSpec): Promise<Excerpt> {
     const session = await this.exact(id);
+    const terms = "around" in spec ? parseTerms(spec.around) : [];
+    if ("around" in spec && !terms.length) throw new CatalogError("invalid", "缺少要定位的词");
+
+    const scanThread = (thread: string, label: string, stream: (onEvent: (event: RawEvent) => void) => void): StreamThread => {
+      let eventCount = 0;
+      const hits: number[] = [];
+      const hitTerms = new Map<number, number[]>();
+      stream((event) => {
+        const ordinal = eventCount++;
+        if (terms.length && !event.injected) {
+          const matched = matchedTerms(event.text, terms);
+          if (matched.length) {
+            hits.push(ordinal);
+            hitTerms.set(ordinal, matched);
+          }
+        }
+      });
+      return { thread, label, eventCount, hits, hitTerms, stream };
+    };
+
+    const mainLoc = this.location(session.id);
+    const hasHistoryBase = Boolean(this.searchIndex.getSessionById(session.id)?.history_base);
+    const threads: StreamThread[] = [
+      scanThread("main", "main", (onEvent) => {
+        if (hasHistoryBase) mainLoc.adapter.streamEvents(mainLoc.originalId, mainLoc.path, onEvent);
+        else this.streamCachedEvents(mainLoc.path, session.size_kb >= 1024, (cb) => mainLoc.adapter.streamEvents(mainLoc.originalId, mainLoc.path, cb), onEvent);
+      }),
+    ];
+
     const childRows = this.searchIndex.getChildFiles(id).filter((cf) => !cf.unreadable);
-    const childThreads: Thread[] = [];
     for (const cf of childRows) {
       const adapter = this.adapterForFile(cf);
       if (!adapter) continue;
@@ -2180,29 +2508,33 @@ export class SessionCatalog {
         ? { kind: "tool_result_file", path: cf.path, thread: cf.thread, parentOriginalId: "" }
         : { kind: "agent", path: cf.path, thread: cf.thread };
       try {
-        childThreads.push({ thread: cf.thread, label: cf.label || adapter.label(childSpec), events: adapter.childEvents(childSpec) });
+        const label = cf.label || adapter.label(childSpec);
+        threads.push(scanThread(cf.thread, label, (onEvent) => adapter.streamChildEvents(childSpec, onEvent)));
       } catch {}
     }
-    const threads: Thread[] = [
-      { thread: "main", label: "main", events: this.mainEvents(session) },
-      ...childThreads,
-    ];
-    const terms = "around" in spec ? parseTerms(spec.around) : [];
-    if ("around" in spec && !terms.length) throw new CatalogError("invalid", "缺少要定位的词");
-    const hits = threads.map(({ events }) => events.flatMap((event, ordinal) => !event.injected && matchedTerms(event.text, terms).length ? [ordinal] : []));
-    const ranges = "around" in spec ? aroundRanges(threads, hits, spec.context ?? 2) : [atRange(threads, spec.at, spec.context ?? 0)];
-    const shown = "around" in spec ? pickRanges(ranges, threads, terms, spec.windows ?? 8) : ranges;
+
+    const ranges = "around" in spec ? aroundRanges(threads, spec.context ?? 2) : [atRange(threads, spec.at, spec.context ?? 0)];
+    const shown = "around" in spec ? pickRanges(ranges, threads, terms.length, spec.windows ?? 8) : ranges;
+
+    const rangesByThread = new Map<number, Range[]>();
+    for (const range of shown) {
+      let list = rangesByThread.get(range.thread);
+      if (!list) rangesByThread.set(range.thread, list = []);
+      list.push(range);
+    }
+    const rendered = new Map<Range, ExcerptWindow>();
+    for (const [threadIdx, threadRanges] of rangesByThread) {
+      for (const [range, win] of renderStreamWindows(threads[threadIdx]!, threadRanges, terms, spec.chars ?? 300)) {
+        rendered.set(range, win);
+      }
+    }
+
     return {
       ...session,
-      threads: threads.map(({ thread, label, events }, position) => ({ thread, label, events: events.length, hits: hits[position]! })),
-      windows: shown.map((range) => renderWindow(threads[range.thread]!, range, terms, spec.chars ?? 300)),
+      threads: threads.map(({ thread, label, eventCount, hits }) => ({ thread, label, events: eventCount, hits })),
+      windows: shown.map((range) => rendered.get(range)!),
       omitted_windows: ranges.length - shown.length,
     };
-  }
-
-  private mainEvents(row: Session): RawEvent[] {
-    const location = this.location(row.id);
-    return location.adapter.events(location.originalId, location.path);
   }
 
   async resolve(prefix: string): Promise<Session> {
@@ -2390,8 +2722,33 @@ export class SessionCatalog {
   }
 
   private async serializedSync(scope: "live" | "all", forceArchive: boolean): Promise<void> {
-    const task = this.scan.then(() => withRealpathMemo(() => this.syncInternal(scope, forceArchive)));
-    this.scan = task.catch(() => {});
+    if (
+      !forceArchive &&
+      this.syncCooldownMs > 0 &&
+      this.lastSyncAt > 0 &&
+      Date.now() - this.lastSyncAt < this.syncCooldownMs &&
+      (this.lastSyncScope === "all" || scope === "live")
+    ) {
+      return;
+    }
+    if (
+      this.inFlightSync &&
+      (!forceArchive || this.inFlightSync.forceArchive) &&
+      (this.inFlightSync.scope === "all" || scope === "live")
+    ) {
+      await this.inFlightSync.promise;
+      return;
+    }
+    const task = this.scan.then(async () => {
+      await withRealpathMemo(() => this.syncInternal(scope, forceArchive));
+      this.lastSyncAt = Date.now();
+      this.lastSyncScope = scope;
+    });
+    const entry = { scope, forceArchive, promise: task };
+    this.inFlightSync = entry;
+    this.scan = task.catch(() => {}).finally(() => {
+      if (this.inFlightSync === entry) this.inFlightSync = null;
+    });
     await task;
   }
 
@@ -2400,9 +2757,9 @@ export class SessionCatalog {
     const marks = this.loadMarks();
     const marksSig = statSignature(this.marksFile);
     const liveRealPaths = new Set<string>();
-    const livePayload = await this.prepareScopeSync("live", this.liveBindings, new Map(), new Map(), marks, 0, true, undefined, liveRealPaths);
+    const livePayload = await this.prepareScopeSync("live", this.liveBindings, new Map(), new Map(), new Map(), marks, 0, true, undefined, liveRealPaths);
     const archiveBindings = [...this.archiveBindings.values()];
-    const archivePayload = await this.prepareScopeSync("archive", archiveBindings, new Map(), new Map(), marks, 0, true, liveRealPaths);
+    const archivePayload = await this.prepareScopeSync("archive", archiveBindings, new Map(), new Map(), new Map(), marks, 0, true, liveRealPaths);
     this.searchIndex.coldBuild([livePayload, archivePayload], {
       archive_indexed: "1",
       archive_source_sig: archiveSig,
@@ -2424,8 +2781,9 @@ export class SessionCatalog {
     // Always sync live roots (~24ms on warm runs)
     const liveFiles = this.searchIndex.getFilesByScope("live");
     const liveSessions = this.searchIndex.getSessionsByScope("live");
+    const liveHistory = this.searchIndex.getHistoryByScope("live");
     const liveRealPaths = new Set<string>();
-    const livePayload = await this.prepareScopeSync("live", this.liveBindings, liveFiles, liveSessions, marks, toolOutCap, false, undefined, liveRealPaths);
+    const livePayload = await this.prepareScopeSync("live", this.liveBindings, liveFiles, liveSessions, liveHistory, marks, toolOutCap, false, undefined, liveRealPaths);
     this.searchIndex.applyScopeSync(livePayload);
 
     // Sync archive roots only when forced, unindexed, or sources.json / archive root dirs changed
@@ -2435,8 +2793,9 @@ export class SessionCatalog {
       if (forceArchive || !archiveIndexed || archiveSig !== prevArchiveSig) {
         const archiveFiles = this.searchIndex.getFilesByScope("archive");
         const archiveSessions = this.searchIndex.getSessionsByScope("archive");
+        const archiveHistory = this.searchIndex.getHistoryByScope("archive");
         const archiveBindings = [...this.archiveBindings.values()];
-        const archivePayload = await this.prepareScopeSync("archive", archiveBindings, archiveFiles, archiveSessions, marks, toolOutCap, false, liveRealPaths);
+        const archivePayload = await this.prepareScopeSync("archive", archiveBindings, archiveFiles, archiveSessions, archiveHistory, marks, toolOutCap, false, liveRealPaths);
         archivePayload.kvUpdates.archive_indexed = "1";
         archivePayload.kvUpdates.archive_source_sig = archiveSig;
         this.searchIndex.applyScopeSync(archivePayload);
@@ -2477,6 +2836,7 @@ export class SessionCatalog {
     bindings: Binding[],
     existingFiles: Map<string, StoredFileRow>,
     existingSessions: Map<string, StoredSession>,
+    existingHistory: Map<string, string[]>,
     marks: Marks,
     toolOutTokenCap: number,
     isCold: boolean,
@@ -2699,11 +3059,16 @@ export class SessionCatalog {
       idsMap.set(meta.id, id);
 
       if (meta.history_base) {
-        try {
-          for (const segPath of file.adapter.history(file.path)) {
-            historyEdges.push({ owner_id: id, segment_path: resolve(segPath) });
-          }
-        } catch {}
+        const cached = !result ? existingHistory.get(id) : undefined;
+        if (cached && cached.length > 0) {
+          for (const segPath of cached) historyEdges.push({ owner_id: id, segment_path: segPath });
+        } else {
+          try {
+            for (const segPath of file.adapter.history(file.path)) {
+              historyEdges.push({ owner_id: id, segment_path: resolve(segPath) });
+            }
+          } catch {}
+        }
       }
 
       const prevSession = task.prevSession;
@@ -2947,7 +3312,15 @@ export class SessionCatalog {
 
   private async exact(id: string): Promise<Session> {
     const match = (rows: Session[]) => rows.find((row) => row.id === id);
-    const session = match(this.index?.rows ?? []) ?? match(await this.list({ fresh: true }));
+    const fromCache = match(this.index?.rows ?? []);
+    if (fromCache) return fromCache;
+    if (this.searchIndex.hasValidDb()) {
+      const stored = this.searchIndex.getSessionById(id);
+      if (stored && this.ensureLocation(stored)) {
+        return this.hydrateSession(stored, this.loadMarks());
+      }
+    }
+    const session = match(await this.list({ fresh: true }));
     if (!session) throw new CatalogError("not_found", `没有 session 匹配 '${id}'`);
     return session;
   }
