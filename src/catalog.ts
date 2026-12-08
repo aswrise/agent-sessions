@@ -2078,13 +2078,26 @@ export class SessionCatalog {
   close(): void {
     this.eventLru.clear();
     this.eventLruBytes = 0;
+    this.index = undefined;
+    this.archiveRows = undefined;
+    this.locations.clear();
     this.searchIndex.close();
+  }
+
+  /** Drops transient caches between resident daemon RPCs to keep RSS minimal. */
+  releaseMemory(): void {
+    this.eventLru.clear();
+    this.eventLruBytes = 0;
+    this.index = undefined;
+    this.archiveRows = undefined;
+    this.locations.clear();
+    this.searchIndex.releaseMemory();
   }
 
   private putEventLru(key: string, events: RawEvent[], bytes: number): void {
     if (this.syncCooldownMs <= 0) return;
-    const MAX_ENTRY = 6 * 1024 * 1024;
-    const MAX_TOTAL = 16 * 1024 * 1024;
+    const MAX_ENTRY = 1 * 1024 * 1024;
+    const MAX_TOTAL = 2 * 1024 * 1024;
     if (bytes > MAX_ENTRY) return;
     const prev = this.eventLru.get(key);
     if (prev) {
@@ -2317,7 +2330,7 @@ export class SessionCatalog {
         try {
           mainTally = streamTally((onEvent) => {
             if (candidate.session.history_base) location.adapter.streamEvents(location.originalId, location.path, onEvent);
-            else this.streamCachedEvents(location.path, row.size_kb >= 1024, (cb) => location.adapter.streamEvents(location.originalId, location.path, cb), onEvent);
+            else this.streamCachedEvents(location.path, true, (cb) => location.adapter.streamEvents(location.originalId, location.path, cb), onEvent);
           }, terms, "main");
           for (const idx of mainTally.seen) seen.add(idx);
         } catch (error) {
@@ -2338,7 +2351,7 @@ export class SessionCatalog {
           ? { kind: "tool_result_file", path: cf.path, thread: cf.thread, parentOriginalId: "" }
           : { kind: "agent", path: cf.path, thread: cf.thread };
         try {
-          const t = streamTally((onEvent) => this.streamCachedEvents(cf.path, false, (cb) => adapter.streamChildEvents(childSpec, cb), onEvent), terms, cf.thread);
+          const t = streamTally((onEvent) => this.streamCachedEvents(cf.path, true, (cb) => adapter.streamChildEvents(childSpec, cb), onEvent), terms, cf.thread);
           if (t.hits > 0 || t.seen.size > 0) {
             for (const idx of t.seen) seen.add(idx);
             childTallies.push({ thread: cf.thread, label: cf.label || adapter.label(childSpec), tally: t });
@@ -2766,6 +2779,7 @@ export class SessionCatalog {
       marks_sig: marksSig,
     });
     this.refreshChildDiagnosticsFromDb();
+    try { writeFileSync(join(this.dataDirectory, ".live-sync-ok"), ""); } catch {}
   }
 
   private async syncInternal(scope: "live" | "all", forceArchive: boolean): Promise<void> {
@@ -2807,6 +2821,7 @@ export class SessionCatalog {
     }
 
     this.refreshChildDiagnosticsFromDb();
+    try { writeFileSync(join(this.dataDirectory, ".live-sync-ok"), ""); } catch {}
   }
 
   private refreshChildDiagnosticsFromDb(): void {

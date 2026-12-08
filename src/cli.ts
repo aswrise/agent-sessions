@@ -325,6 +325,7 @@ export async function main(argv = process.argv.slice(2), options: { html?: strin
       await serveCliDaemon({
         socketPath,
         stamp,
+        onAfterRequest: () => catalog.releaseMemory(),
         onShutdown: () => catalog.close(),
         execute: async (req) => {
           const outLines: string[] = [];

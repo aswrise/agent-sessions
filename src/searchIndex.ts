@@ -269,8 +269,8 @@ function configurePragmas(db: Database): void {
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA synchronous = NORMAL;");
   db.exec("PRAGMA mmap_size = 0;");
-  db.exec("PRAGMA cache_size = -4000;");
-  db.exec("PRAGMA temp_store = MEMORY;");
+  db.exec("PRAGMA cache_size = -2000;");
+  db.exec("PRAGMA temp_store = FILE;");
   db.exec("PRAGMA busy_timeout = 5000;");
 }
 
@@ -378,6 +378,14 @@ export class SearchIndex {
   private invalidateSnapshot(): void {
     this.writeGen++;
     this.snapshot = undefined;
+  }
+
+  /** Releases in-memory metadata snapshot and asks SQLite to shrink its page cache. */
+  releaseMemory(): void {
+    this.snapshot = undefined;
+    if (this.db) {
+      try { this.db.exec("PRAGMA shrink_memory;"); } catch {}
+    }
   }
 
   private loadSnapshot(db: Database) {

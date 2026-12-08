@@ -7,7 +7,7 @@ description: 用 agent-sessions 的 `sessions` CLI 回忆过去的 Claude Code�
 
 `sessions` CLI 覆盖 `--tool` 列出的全部工具、所有项目和已登记的归档，正文、工具调用与输出、子 agent 都在检索范围内。参数以 `sessions --help` 为准。
 
-0. **确认可用**。`command -v sessions` 找不到时，告诉用户按 agent-sessions 仓库 README 的「Build from source」安装，不要改用零散 grep 下「没讨论过」的结论。结果和预期不符（比如某种会话格式搜不到）时，先比对二进制的修改时间和仓库最新提交，本机二进制可能过旧；重装用 README 里的 `install -m 755`，不要 `cp` 覆盖正在使用的文件。
+0. **确认可用**。`command -v sessions` 找不到时，告诉用户按 agent-sessions 仓库 README 的「Build from source」安装，不要改用零散 grep 下「没讨论过」的结论。结果和预期不符（比如某种会话格式搜不到）时，先比对二进制的修改时间和仓库最新提交，本机二进制可能过旧；重装用 `bun run compile` 产出 `build/sessions`（原生 ARM64 快路径入口）与 `build/sessions-core`（后端），再用 `install -m 755` 原子安装到 `~/.local/bin/`，不要 `cp` 覆盖正在使用的文件。`find`、`index --status`、`stars` 在索引新鲜时由原生二进制直接只读查 SQLite 完成（~2–20ms、零常驻）；遇到脏文件或 `show`/`list`/`--rebuild` 时自动经 Unix socket 转发给 `sessions-core`（空闲 15s 自动退出）。
 
 1. **搜**。每个参数是一个词，全部命中才算（AND）；短语加引号。先窄后宽：
 

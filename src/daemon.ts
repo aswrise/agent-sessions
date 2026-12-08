@@ -20,7 +20,7 @@ export interface DaemonRpcResponse {
   recycle?: boolean;
 }
 
-const IDLE_MS = 60_000;
+const IDLE_MS = 15_000;
 const STALE_LOCK_MS = 5_000;
 const START_WAIT_MS = 2_000;
 const MAX_UNIX_SOCKET_PATH = 96;
@@ -29,7 +29,7 @@ export function binaryStamp(version: string): string {
   if (!import.meta.url.includes("/$bunfs/")) return `dev:${version}`;
   try {
     const st = statSync(process.execPath);
-    return `${version}:${st.mtimeMs}:${st.size}`;
+    return `${version}:${Math.floor(st.mtimeMs)}:${st.size}`;
   } catch {
     return version;
   }
@@ -153,6 +153,7 @@ export async function serveCliDaemon(options: {
   socketPath: string;
   stamp: string;
   execute: (req: DaemonRpcRequest) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
+  onAfterRequest?: () => void;
   onShutdown: () => void;
 }): Promise<void> {
   mkdirSync(dirname(options.socketPath), { recursive: true });
@@ -208,7 +209,8 @@ export async function serveCliDaemon(options: {
           } catch (error) {
             return { exitCode: 1, stdout: "", stderr: error instanceof Error ? error.message : "操作失败" };
           } finally {
-            if (process.memoryUsage().rss > 100_000_000) Bun.gc(true);
+            try { options.onAfterRequest?.(); } catch {}
+            Bun.gc(true);
           }
         });
         queue = task.catch(() => {});
