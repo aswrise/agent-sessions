@@ -883,7 +883,9 @@ async function runIndexWorkers(jobs: IndexBatchJob[]): Promise<IndexBatchResult[
   const maxWorkers = Math.min(2, Math.max(1, navigator.hardwareConcurrency - 1));
   const workers = Array.from({ length: Math.min(jobs.length, maxWorkers) },
     // A compiled binary embeds the worker under its source path, which import.meta.url does not resolve to.
-    () => new Worker(import.meta.url.includes("/$bunfs/") ? "./src/indexWorker.ts" : new URL("./indexWorker.ts", import.meta.url)));
+    () => (import.meta.url.includes("/$bunfs/")
+      ? new Worker("./src/indexWorker.ts")
+      : new Worker(new URL("./indexWorker.ts", import.meta.url))));
   let next = 0;
   try {
     await Promise.all(workers.map((worker) => new Promise<void>((resolve, reject) => {
@@ -2252,7 +2254,9 @@ export class SessionCatalog {
     return structuredClone(tool ? scoped.filter((row) => row.tool === tool) : scoped);
   }
 
-  sourceDiagnostics(): SourceDiagnostic[] { return structuredClone([...this.diagnostics, ...this.childDiagnostics]); }
+  sourceDiagnostics(): SourceDiagnostic[] {
+    return [...this.diagnostics, ...this.childDiagnostics].map((item) => ({ ...item }));
+  }
 
   async detail(id: string): Promise<Transcript> {
     const session = await this.exact(id);

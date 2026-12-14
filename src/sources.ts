@@ -79,15 +79,16 @@ export function readSources(file: string, home: string): { sources: ArchiveSourc
         const roots = item.roots.map((root) => {
           if (!object(root) || !identifier(root.id) || rootIds.has(root.id) || !isTool(root.tool)) throw new Error(sourceCopy.errors.root);
           rootIds.add(root.id);
-          return { id: root.id, tool: root.tool, path: pathValue(root.path) };
+          return { id: String(root.id), tool: root.tool, path: pathValue(root.path) };
         });
         if (item.cwdMappings !== undefined && !Array.isArray(item.cwdMappings)) throw new Error(sourceCopy.errors.mappings);
         const cwdMappings = (item.cwdMappings ?? []).map((mapping: unknown) => {
           if (!object(mapping) || typeof mapping.from !== "string" || !historicalPath(mapping.from).isAbsolute(mapping.from) || mapping.from.includes("\0")) throw new Error(sourceCopy.errors.mappingFrom);
           return { from: historicalPath(mapping.from).normalize(mapping.from), to: pathValue(mapping.to) };
         });
-        sources.push({ id: item.id, label: typeof item.label === "string" ? item.label : item.id, roots, cwdMappings,
-          ...(typeof item.scope === "string" ? { scope: item.scope } : {}),
+        const id = String(item.id);
+        sources.push({ id, label: typeof item.label === "string" ? String(item.label) : id, roots, cwdMappings,
+          ...(typeof item.scope === "string" ? { scope: String(item.scope) } : {}),
           ...(item.continuationDirectory === undefined ? {} : { continuationDirectory: pathValue(item.continuationDirectory) }) });
       } catch (error) { diagnostics.push({ source_id: sourceId, level: "error", message: error instanceof Error ? error.message : sourceCopy.errors.source }); }
     }

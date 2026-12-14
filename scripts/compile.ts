@@ -27,11 +27,18 @@ const coreOutfile = buildNative ? resolve(dirname(outfile), `sessions-core${ext}
 
 mkdirSync(dirname(outfile), { recursive: true });
 
+const bunParts = Bun.version.split(".").map(Number);
+const supportsAot = (bunParts[0] ?? 0) > 1 || ((bunParts[0] ?? 0) === 1 && (bunParts[1] ?? 0) >= 5);
+const useAot = supportsAot && !process.argv.includes("--no-aot");
+const compileFlags = useAot
+  ? ["--aot", "--trim", "--no-compile-function-source", "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig"]
+  : ["--bytecode", "--format=esm", "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig"];
+
 try {
   for (const command of [
     [process.execPath, "run", "build:ui"],
     [process.execPath, "scripts/embed.ts"],
-    [process.execPath, "build", "--compile", `--target=${target}`, "build/standalone.ts", "src/indexWorker.ts", `--outfile=${coreOutfile}`],
+    [process.execPath, "build", "--compile", ...compileFlags, `--target=${target}`, "build/standalone.ts", "src/indexWorker.ts", `--outfile=${coreOutfile}`],
   ]) {
     const result = Bun.spawnSync(command, { stdout: "inherit", stderr: "inherit" });
     if (result.exitCode) process.exit(result.exitCode);
