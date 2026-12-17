@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libgen.h>
@@ -1018,6 +1019,39 @@ static bool path_newer_than(const char *path, double ref_ms) {
     return stat_mtime_ms(&st) > ref_ms;
 }
 
+enum watch_kind { ROLLOUT_DIRS, ANNOTATION_FILES };
+
+static bool entries_newer_than(const char *path, double ref_ms, enum watch_kind kind) {
+    DIR *dir = opendir(path);
+    if (!dir) return errno != ENOENT;
+    bool dirty = false;
+    while (!dirty) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) { dirty = errno != 0; break; }
+        const char *name = entry->d_name;
+        if (kind == ROLLOUT_DIRS) {
+            if (entry->d_type != DT_DIR && entry->d_type != DT_UNKNOWN) continue;
+            if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        } else {
+            const char *ext = strrchr(name, '.');
+            if (!ext || strcmp(ext, ".pbtxt")) continue;
+        }
+        struct stat st;
+        if (fstatat(dirfd(dir), name, &st, AT_SYMLINK_NOFOLLOW) != 0) { dirty = true; break; }
+        if (kind == ANNOTATION_FILES) {
+            dirty = stat_mtime_ms(&st) > ref_ms;
+        } else if (S_ISDIR(st.st_mode)) {
+            char child[PATH_MAX];
+            dirty = stat_mtime_ms(&st) > ref_ms ||
+                    snprintf(child, sizeof(child), "%s/%s", path, name) >= (int)sizeof(child) ||
+                    entries_newer_than(child, ref_ms, kind);
+        }
+    }
+    closedir(dir);
+    return dirty;
+}
+
 static bool is_index_fresh(sqlite3 *db, const char *home, const char *data_dir) {
     char val[64];
     if (!db_get_kv(db, "schema_version", val, sizeof(val)) || strcmp(val, INDEX_SCHEMA_VERSION) != 0) return false;
@@ -1069,6 +1103,10 @@ static bool is_index_fresh(sqlite3 *db, const char *home, const char *data_dir) 
     for (size_t i = 0; i < sizeof(rel_paths) / sizeof(rel_paths[0]); i++) {
         snprintf(p, sizeof(p), "%s/%s", home, rel_paths[i]);
         if (path_newer_than(p, sync_ms)) return false;
+        if (!strcmp(rel_paths[i], ".codex/archived_sessions") && entries_newer_than(p, sync_ms, ROLLOUT_DIRS)) return false;
+        if ((!strcmp(rel_paths[i], ".gemini/antigravity/annotations") ||
+             !strcmp(rel_paths[i], ".gemini/antigravity-cli/annotations")) &&
+            entries_newer_than(p, sync_ms, ANNOTATION_FILES)) return false;
     }
 
     /* Quick stat check on indexed live files to detect in-place edits or deletions */

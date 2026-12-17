@@ -534,6 +534,41 @@ describe("SessionCatalog search robustness", () => {
     }
   });
 
+  test.each([".jsonl", ".jsonl.zst"])("updates an unchanged continuation's history after archiving its ancestor (%s)", async (suffix) => {
+    const { home, catalog } = setup();
+    const dir = join(home, ".codex/sessions/2026/07/14");
+    const parent = join(dir, "rollout-ancestor.jsonl");
+    const tip = join(dir, "rollout-continuation.jsonl");
+    const message = (text: string) => ({
+      type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text }] },
+    });
+    const base = lines([{ type: "session_meta", payload: { id: "ancestor", cwd: "/tmp/p" } }, message("ancestorword")]);
+    const history_base = { thread_id: "ancestor", end_byte_offset: Buffer.byteLength(base) };
+    const body = lines([{ type: "session_meta", payload: { id: "continuation", cwd: "/tmp/p", history_base } }, message("tipword")]) + padding;
+    writeFileSync(parent, base + padding);
+    if (suffix === ".jsonl") writeFileSync(tip, body);
+    else writeFileSync(tip + ".zst", Bun.zstdCompressSync(body));
+    const db = new Database(join(home, ".codex/state_5.sqlite"));
+    db.run("ALTER TABLE threads ADD COLUMN rollout_path TEXT");
+    db.run("INSERT INTO threads VALUES ('continuation', 'Title', 'indexed first message', ?)", [tip]);
+    db.close();
+
+    const find = async () => (await catalog.find({ terms: ["ancestorword", "tipword"] })).results.map(({ id }) => id);
+    expect(await find()).toEqual(["continuation"]);
+    const index = new Database(join(home, ".local/share/session-snapshots/search-index.sqlite"), { readonly: true });
+    const edges = () => index.query("SELECT segment_path FROM session_history WHERE owner_id = 'continuation'").all();
+    expect(edges()).toEqual([{ segment_path: parent }]);
+    const archived = join(home, ".codex/archived_sessions");
+    mkdirSync(archived);
+    const moved = join(archived, basename(parent));
+    renameSync(parent, moved);
+    await catalog.list({ fresh: true });
+    expect(edges()).toEqual([{ segment_path: moved }]);
+    index.close();
+    expect(await find()).toEqual(["continuation"]);
+    expect((await catalog.detail("continuation")).messages.map(({ text }) => text)).toEqual(["ancestorword", "tipword"]);
+  });
+
   test.each([true, false])("resolves history_base across Codex roots (archived parent %s)", async (archivedParent) => {
     const { home, catalog } = setup();
     const active = join(home, ".codex/sessions/2026/07/14");

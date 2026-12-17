@@ -28,7 +28,8 @@ describe("native C fast-path parity with sessions-core", () => {
       const env = { HOME: home, SESSIONS_NO_DAEMON: "1", SESSIONS_CORE_BIN: CORE_BIN };
       const nativeOnly = { ...env, SESSIONS_CORE_BIN: "/usr/bin/false" };
       const dir = join(home, ".codex/archived_sessions");
-      mkdirSync(dir, { recursive: true });
+      const nested = join(dir, "2026/12");
+      mkdirSync(nested, { recursive: true });
       const rollout = (id: string, text: string) => [
         JSON.stringify({ type: "session_meta", payload: { id, cwd: "/tmp/project" } }),
         JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text }] } }),
@@ -40,7 +41,8 @@ describe("native C fast-path parity with sessions-core", () => {
       const logs = join(agy, "brain/agychat/.system_generated/logs");
       mkdirSync(logs, { recursive: true });
       mkdirSync(join(agy, "annotations"));
-      writeFileSync(join(agy, "annotations/agychat.pbtxt"), "archived:true\n");
+      const annotation = join(agy, "annotations/agychat.pbtxt");
+      writeFileSync(annotation, 'title:"oldannotation" archived:true\n');
       writeFileSync(join(logs, "transcript_full.jsonl"), JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "savedneedle" }) + "\n");
 
       const ids = ["agychat", "packed", "plain"];
@@ -68,10 +70,24 @@ describe("native C fast-path parity with sessions-core", () => {
       expect(fast().exitCode).toBe(1);
       const refreshed = runBin(NATIVE_BIN, ["find", "lateneedle", "--json"], env);
       expect(JSON.parse(refreshed.stdout)).toMatchObject({ total: 1, results: [{ id: "late" }] });
+
+      await Bun.sleep(1100);
+      expect(fast().exitCode).toBe(0);
+      writeFileSync(join(nested, "rollout-nested.jsonl"), rollout("nested", "nestedneedle"));
+      expect(fast().exitCode).toBe(1);
+      const nestedHit = runBin(NATIVE_BIN, ["find", "nestedneedle", "--json"], env);
+      expect(JSON.parse(nestedHit.stdout)).toMatchObject({ total: 1, results: [{ id: "nested" }] });
+
+      await Bun.sleep(1100);
+      expect(fast().exitCode).toBe(0);
+      writeFileSync(annotation, 'title:"newannotation" archived:true\n');
+      expect(fast().exitCode).toBe(1);
+      const renamed = runBin(NATIVE_BIN, ["find", "newannotation", "--json"], env);
+      expect(JSON.parse(renamed.stdout)).toMatchObject({ total: 1, results: [{ id: "agychat" }] });
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test.skipIf(!HAS_BINARIES)("matches sessions-core output across find, index --status, stars, filters, CJK, and --json", () => {
     const home = mkdtempSync(join(tmpdir(), "sessions-native-parity-"));

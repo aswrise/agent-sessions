@@ -104,6 +104,7 @@ export interface ScopeSyncPayload {
   scope: "live" | "archive";
   sessions: StoredSession[];
   historyEdges: { owner_id: string; segment_path: string }[];
+  historyChanged?: boolean;
   /** New or changed files whose FTS tokens need writing (or unreadable status updating). */
   upsertFiles: IndexedFileInput[];
   /** Existing files whose owner/role/label/cwd changed without content changing. */
@@ -677,6 +678,7 @@ export class SearchIndex {
     if (
       !vanishedIds.length &&
       !changedSessions.length &&
+      !payload.historyChanged &&
       !payload.upsertFiles.length &&
       !payload.relocateFiles.length &&
       !payload.deleteFileIds.length &&
@@ -757,8 +759,8 @@ export class SearchIndex {
         deleteMetaFts.run(rowid);
         if (meta.tier1 || meta.other) insertMetaFts.run(rowid, meta.tier1, meta.other);
       }
-      // 4. Refresh history_base edges only if sessions changed
-      if (vanishedIds.length || changedSessions.length) {
+      // 4. A segment can move without changing its continuation.
+      if (vanishedIds.length || changedSessions.length || payload.historyChanged) {
         deleteHistoryForScope.run(payload.scope);
         for (const edge of payload.historyEdges) insertHistory.run(edge.owner_id, edge.segment_path);
       }

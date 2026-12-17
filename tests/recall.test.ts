@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { SessionCatalog } from "../src/catalog.ts";
+import { fixtureHome } from "./fixture-home.ts";
 
 const TERMS = ["zeta7", "quux9", "say\"hi", "c:\\tmp9", "召回词", "Kappa3"];
 type Placement = "projected" | "injected" | "noise";
@@ -163,6 +164,23 @@ function rawContains(file: GeneratedFile, term: string): boolean {
 }
 
 describe("find recall property", () => {
+  test("attributes a compressed archived Codex subagent to its active parent", async () => {
+    const { home, cleanup } = fixtureHome();
+    try {
+      const child = join(home, ".codex/sessions/2026/07/14/rollout-2026-07-14T05-00-00-codex-kid.jsonl");
+      const archived = join(home, ".codex/archived_sessions/rollout-codex-kid.jsonl.zst");
+      mkdirSync(dirname(archived));
+      writeFileSync(archived, Bun.zstdCompressSync(readFileSync(child)));
+      rmSync(child);
+      const catalog = new SessionCatalog({ home });
+      const found = await catalog.find({ terms: ["fixture-kid-output"] });
+      expect(found.results.map(({ id, match }) => [id, match.threads])).toEqual([
+        ["codex-b", [{ thread: "codex-kid", label: "Euclid", hits: 1 }]],
+      ]);
+      expect((await catalog.find({ terms: ["fixture-grandkid-text"] })).results.map(({ id }) => id)).toEqual(["codex-b"]);
+    } finally { cleanup(); }
+  });
+
   test("recalls upstream archived Antigravity app and CLI transcripts without local archive marks", async () => {
     const home = mkdtempSync(join(tmpdir(), "agy-archived-"));
     roots.push(home);
@@ -188,6 +206,9 @@ describe("find recall property", () => {
     expect(rows.map(({ archived }) => archived)).toEqual([false, false]);
     const found = await catalog.find({ terms: ["archivedagyneedle"] });
     expect(found.results.map(({ id }) => id).sort()).toEqual(["antigravity", "antigravity-cli"]);
+    writeFileSync(join(home, ".gemini/antigravity-cli/annotations/antigravity-cli.pbtxt"), 'title:"New title" archived:true\n');
+    expect((await catalog.find({ terms: ["New title"] })).results.map(({ id }) => id)).toEqual(["antigravity-cli"]);
+    expect((await catalog.find({ terms: ["Saved chat"] })).results.map(({ id }) => id)).toEqual(["antigravity"]);
   });
 
   test("attributes or counts every raw hit and returns exactly the Sessions whose readable events hold every term", async () => {

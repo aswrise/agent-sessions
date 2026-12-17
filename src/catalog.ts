@@ -306,7 +306,12 @@ async function heads(paths: string[], length: number, unreadable: Unreadable[]):
   await Promise.all(Array.from({ length: Math.min(PREFETCH_CONCURRENCY, paths.length) }, async () => {
     while (next < paths.length) {
       const path = paths[next++]!;
-      try { result.set(path, await Bun.file(path).slice(0, length).text()); }
+      try {
+        const text = path.endsWith(".zst")
+          ? readSession(path).subarray(0, length).toString("utf8")
+          : await Bun.file(path).slice(0, length).text();
+        result.set(path, text);
+      }
       catch (error) { unreadable.push({ path, reason: error instanceof Error ? error.message : String(error) }); }
     }
   }));
@@ -1215,13 +1220,17 @@ class CodexAdapter extends JsonlAdapter {
   }
 
   discover(): string[] {
-    if (this.archive) return this.files("**/*.jsonl");
+    if (this.archive) {
+      this.historyFiles = this.files("**/*.jsonl");
+      return this.historyFiles;
+    }
     const active = this.files("*/*/*/rollout-*.{jsonl,jsonl.zst}");
     const archived = this.archivedRoot && existsSync(this.archivedRoot)
       ? [...new Bun.Glob("**/rollout-*.{jsonl,jsonl.zst}").scanSync({ cwd: this.archivedRoot, absolute: true, dot: true })]
       : [];
     this.discoveredCount = active.length + archived.length;
-    return [...active, ...archived];
+    this.historyFiles = [...active, ...archived];
+    return this.historyFiles;
   }
 
   parse(path: string): ParsedMetadata | null {
@@ -1229,7 +1238,6 @@ class CodexAdapter extends JsonlAdapter {
     if (!this.archive && this.indexedMetadata.has(indexedPath)) {
       const indexed = this.indexedMetadata.get(indexedPath);
       if (!indexed) return null;
-      if (path.endsWith(".zst")) return indexed;
       const meta = parseRecord(headLine(path));
       const payload = meta && isRecord(meta.payload) ? meta.payload : undefined;
       const birth = isoToEpoch(payload?.timestamp) ?? isoToEpoch(meta?.timestamp);
@@ -1348,7 +1356,7 @@ class CodexAdapter extends JsonlAdapter {
         }
         const path = stringValue(row.rollout_path);
         if (!id || !path || this.archive && !this.allowed(path)) continue;
-        const indexedPath = this.archive ? realPath(path) : resolve(path);
+        const indexedPath = this.archive ? realPath(path) : resolve(path).replace(/\.zst$/, "");
         const validFirst = first && !["<", "#", "⚠"].some((prefix) => first.startsWith(prefix));
         if (row.thread_source === "subagent") {
           if (this.archive) archiveSubagents.set(indexedPath, id);
@@ -1419,11 +1427,12 @@ class CodexAdapter extends JsonlAdapter {
 
   override async children(knownFiles?: Map<string, StoredFileRow>): Promise<Children> {
     const unreadable: Unreadable[] = [];
-    const paths = walk(this.root, (parts) => parts.at(-1)!.endsWith(".jsonl") && (this.archive || parts.length === 4 && parts[3]!.startsWith("rollout-")), unreadable)
-      .filter((path) => this.allowed(path));
+    const rollout = (name: string) => name.startsWith("rollout-") && /\.jsonl(?:\.zst)?$/.test(name);
+    const paths = walk(this.root, (parts) => this.archive
+      ? /\.jsonl(?:\.zst)?$/.test(parts.at(-1)!)
+      : parts.length === 4 && rollout(parts[3]!), unreadable).filter((path) => this.allowed(path));
     if (!this.archive && this.archivedRoot && existsSync(this.archivedRoot)) {
-      paths.push(...walk(this.archivedRoot, (parts) => parts.at(-1)!.endsWith(".jsonl") && parts.at(-1)!.startsWith("rollout-"), unreadable)
-        .filter((path) => this.allowed(path)));
+      paths.push(...walk(this.archivedRoot, (parts) => rollout(parts.at(-1)!), unreadable).filter((path) => this.allowed(path)));
     }
     // Skip reading 4KB heads for files already known to be main or skip with unchanged stat.
     const toProbe = knownFiles ? paths.filter((path) => {
@@ -1441,7 +1450,7 @@ class CodexAdapter extends JsonlAdapter {
       if (!indexed && !/"thread_source":"subagent"|"parent_thread_id"|"subagent":\{/.test(text)) return [];
       const field = (name: string) => text.match(new RegExp(`"${name}":"([^"]*)"`))?.[1] ?? "";
       const parent = field("parent_thread_id");
-      return [{ kind: "agent", path, thread: field("id") || indexed || basename(path, ".jsonl"), ...(parent ? { parentOriginalId: parent } : {}) }];
+      return [{ kind: "agent", path, thread: field("id") || indexed || basename(path).replace(/\.jsonl(?:\.zst)?$/, ""), ...(parent ? { parentOriginalId: parent } : {}) }];
     });
     return { files, unreadable };
   }
@@ -1475,8 +1484,8 @@ class CodexAdapter extends JsonlAdapter {
         return name.endsWith(`-${base.thread_id}.jsonl`) || name.endsWith(`_${base.thread_id}.jsonl`);
       });
       // Search resolves every continued row's chain; one walk serves them all unless a segment is newer than it.
-      let matches = named(candidates ??= this.historyFiles ??= this.discover());
-      if (!matches.length) matches = named(candidates = this.historyFiles = this.discover());
+      let matches = named(candidates ??= this.historyFiles ?? this.discover());
+      if (!matches.length) matches = named(candidates = this.discover());
       if (matches.length !== 1)
         throw new CatalogError("not_found", `Codex 会话历史文件缺失或不唯一: ${base.thread_id}`);
       segment = { path: matches[0]!, end: base.end_byte_offset };
@@ -1686,12 +1695,22 @@ class AgyAdapter extends JsonlAdapter {
   }
 
   override upstreamSignature(): string {
-    const dbSig = [this.dbFile, `${this.dbFile}-wal`, this.historyFile].map((path) => {
-      try { const stat = statSync(path); return `${stat.ctimeMs}:${stat.mtimeMs}:${stat.size}`; } catch { return ""; }
+    return this.metadataState().signature;
+  }
+
+  private metadataState() {
+    const dbSig = [this.dbFile, `${this.dbFile}-wal`, this.historyFile].map(statSignature);
+    let annFiles: string[] = [];
+    if (!this.archive || this.allowed(this.annotationsDir)) {
+      try {
+        annFiles = readdirSync(this.annotationsDir).filter((name) => name.endsWith(".pbtxt")).sort();
+      } catch {}
+    }
+    const annSig = annFiles.map((name) => {
+      const path = join(this.annotationsDir, name);
+      return this.archive && !this.allowed(path) ? "" : `${name}:${statSignature(path)}`;
     });
-    let annDirSig = "";
-    try { const st = statSync(this.annotationsDir); annDirSig = `${st.ctimeMs}:${st.mtimeMs}`; } catch {}
-    return [...dbSig, annDirSig].join("|");
+    return { annFiles, signature: [...dbSig, ...annSig].join("|") };
   }
 
   upstreamUpdate(path: string, prev: StoredSession): Partial<Metadata> | null {
@@ -1775,21 +1794,7 @@ class AgyAdapter extends JsonlAdapter {
       this.namesSignature = "unavailable";
       return new Map();
     }
-    const dbSig = [this.dbFile, `${this.dbFile}-wal`, this.historyFile].map((path) => {
-      try { const stat = statSync(path); return `${stat.ctimeMs}:${stat.mtimeMs}:${stat.size}`; } catch { return ""; }
-    });
-    let annFiles: string[] = [];
-    if (existsSync(this.annotationsDir)) {
-      try {
-        annFiles = readdirSync(this.annotationsDir).filter((name) => name.endsWith(".pbtxt")).sort();
-      } catch {}
-    }
-    const annSig = annFiles.map((name) => {
-      const path = join(this.annotationsDir, name);
-      if (this.archive && !this.allowed(path)) return "";
-      try { const stat = statSync(path); return `${name}:${stat.ctimeMs}:${stat.mtimeMs}:${stat.size}`; } catch { return ""; }
-    });
-    const signature = [...dbSig, ...annSig].join("|");
+    const { annFiles, signature } = this.metadataState();
     if (this.namesLoaded && signature === this.namesSignature) return this.names;
 
     const meta = new Map<string, AgySummaryMeta>();
@@ -3043,7 +3048,9 @@ export class SessionCatalog {
 
     const archiveRoots = [...this.archiveBindings.values()].map((b) => b.adapter.root);
     const sessions: StoredSession[] = [];
-    const historyEdges: { owner_id: string; segment_path: string }[] = [];
+    const historyEdges: ScopeSyncPayload["historyEdges"] = [];
+    const currentPaths = existingHistory.size ? new Set(discovered.map((file) => file.path)) : undefined;
+    let historyChanged = false;
     const metaFtsUpdates: MetaFtsInput[] = [];
     const upsertFiles: IndexedFileInput[] = [...unreadableMainFiles];
     const relocateFiles: ScopeSyncPayload["relocateFiles"] = [];
@@ -3104,16 +3111,14 @@ export class SessionCatalog {
       idsMap.set(meta.id, id);
 
       if (meta.history_base) {
-        const cached = !result ? existingHistory.get(id) : undefined;
-        if (cached && cached.length > 0) {
-          for (const segPath of cached) historyEdges.push({ owner_id: id, segment_path: segPath });
-        } else {
-          try {
-            for (const segPath of file.adapter.history(file.path)) {
-              historyEdges.push({ owner_id: id, segment_path: resolve(segPath) });
-            }
-          } catch {}
+        const cached = existingHistory.get(id) ?? [];
+        let segments = cached;
+        if (result || !cached.length || cached.some((path) => !currentPaths?.has(path) || mainResultByPath.has(path))) {
+          try { segments = file.adapter.history(file.path).map((path) => resolve(path)); }
+          catch { segments = []; }
+          if (segments.length !== cached.length || segments.some((path) => !cached.includes(path))) historyChanged = true;
         }
+        for (const segment_path of segments) historyEdges.push({ owner_id: id, segment_path });
       }
 
       const prevSession = task.prevSession;
@@ -3272,6 +3277,7 @@ export class SessionCatalog {
       scope,
       sessions,
       historyEdges,
+      historyChanged,
       upsertFiles,
       relocateFiles,
       deleteFileIds,
