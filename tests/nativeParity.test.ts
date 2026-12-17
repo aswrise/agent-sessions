@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,6 +22,57 @@ function runBin(bin: string, args: string[], env: Record<string, string>) {
 }
 
 describe("native C fast-path parity with sessions-core", () => {
+  test.skipIf(!HAS_BINARIES)("uses native find for upstream archives and refreshes missing roots or new rollouts", async () => {
+    const home = mkdtempSync(join(tmpdir(), "sessions-native-archives-"));
+    try {
+      const env = { HOME: home, SESSIONS_NO_DAEMON: "1", SESSIONS_CORE_BIN: CORE_BIN };
+      const nativeOnly = { ...env, SESSIONS_CORE_BIN: "/usr/bin/false" };
+      const dir = join(home, ".codex/archived_sessions");
+      mkdirSync(dir, { recursive: true });
+      const rollout = (id: string, text: string) => [
+        JSON.stringify({ type: "session_meta", payload: { id, cwd: "/tmp/project" } }),
+        JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text }] } }),
+        JSON.stringify({ padding: "x".repeat(2200) }),
+      ].join("\n") + "\n";
+      writeFileSync(join(dir, "rollout-plain.jsonl"), rollout("plain", "savedneedle"));
+      writeFileSync(join(dir, "rollout-packed.jsonl.zst"), Bun.zstdCompressSync(rollout("packed", "savedneedle")));
+      const agy = join(home, ".gemini/antigravity");
+      const logs = join(agy, "brain/agychat/.system_generated/logs");
+      mkdirSync(logs, { recursive: true });
+      mkdirSync(join(agy, "annotations"));
+      writeFileSync(join(agy, "annotations/agychat.pbtxt"), "archived:true\n");
+      writeFileSync(join(logs, "transcript_full.jsonl"), JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "savedneedle" }) + "\n");
+
+      const ids = ["agychat", "packed", "plain"];
+      const listed = runBin(NATIVE_BIN, ["list", "--json"], env);
+      expect(JSON.parse(listed.stdout).sessions.map((row: { id: string }) => row.id).sort()).toEqual(ids);
+      for (const id of ids) {
+        const shown = runBin(NATIVE_BIN, ["show", id, "--json"], env);
+        expect(JSON.parse(shown.stdout)).toMatchObject({ id, messages: [{ text: "savedneedle" }] });
+      }
+
+      const args = ["find", "savedneedle", "--json"];
+      const core = runBin(CORE_BIN, args, env);
+      expect(JSON.parse(core.stdout).results.map((row: { id: string }) => row.id).sort()).toEqual(ids);
+      const fast = () => runBin(NATIVE_BIN, args, nativeOnly);
+      expect(JSON.parse(fast().stdout)).toEqual(JSON.parse(core.stdout));
+
+      const db = new Database(join(home, ".local/share/session-snapshots/search-index.sqlite"));
+      db.run("DELETE FROM meta_kv WHERE key = 'live_roots_version'");
+      db.close();
+      expect(fast().exitCode).toBe(1);
+      expect(runBin(NATIVE_BIN, args, env).exitCode).toBe(0);
+      await Bun.sleep(1100);
+      expect(fast().exitCode).toBe(0);
+      writeFileSync(join(dir, "rollout-late.jsonl"), rollout("late", "lateneedle"));
+      expect(fast().exitCode).toBe(1);
+      const refreshed = runBin(NATIVE_BIN, ["find", "lateneedle", "--json"], env);
+      expect(JSON.parse(refreshed.stdout)).toMatchObject({ total: 1, results: [{ id: "late" }] });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   test.skipIf(!HAS_BINARIES)("matches sessions-core output across find, index --status, stars, filters, CJK, and --json", () => {
     const home = mkdtempSync(join(tmpdir(), "sessions-native-parity-"));
     try {

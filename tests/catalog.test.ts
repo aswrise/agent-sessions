@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { Database } from "bun:sqlite";
-import { appendFileSync, chmodSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -50,6 +50,35 @@ describe("SessionCatalog", () => {
       "pi-c", "codex-b",
     ]);
     expect((await catalog.list({ fresh: true })).map((session) => session.id)).not.toContain("codex-child");
+  });
+
+  test.each([".jsonl", ".jsonl.zst"])("tracks a Codex move into archived_sessions without stale rows (%s)", async (suffix) => {
+    const { home, catalog } = setup();
+    const active = join(home, ".codex/sessions/2026/07/14/rollout-codex-b.jsonl");
+    const dir = join(home, ".codex/archived_sessions");
+    const archived = join(dir, "rollout-codex-b" + suffix);
+    const db = new Database(join(home, ".codex/state_5.sqlite"));
+    db.run("ALTER TABLE threads ADD COLUMN archived INTEGER DEFAULT 0");
+    db.run("ALTER TABLE threads ADD COLUMN rollout_path TEXT");
+    db.run("UPDATE threads SET rollout_path = ? WHERE id = 'codex-b'", [active]);
+    const expected = (await catalog.detail("codex-b")).messages;
+    expect((await catalog.find({ terms: ["fixture-assistant-codex"] })).total).toBe(1);
+    mkdirSync(dir);
+    if (suffix === ".jsonl") renameSync(active, archived);
+    else {
+      writeFileSync(archived, Bun.zstdCompressSync(readFileSync(active)));
+      rmSync(active);
+    }
+    db.run("UPDATE threads SET archived = 1, rollout_path = ? WHERE id = 'codex-b'", [archived]);
+    db.close();
+
+    const rows = (await catalog.list({ fresh: true })).filter((row) => row.id === "codex-b");
+    expect(rows).toMatchObject([{ source_path: archived, archived: false, name: "Codex explicit" }]);
+    expect((await catalog.detail("codex-b")).messages).toEqual(expected);
+    expect((await catalog.find({ terms: ["fixture-assistant-codex"] })).results.map(({ id }) => id)).toEqual(["codex-b"]);
+    const index = new Database(join(home, ".local/share/session-snapshots/search-index.sqlite"), { readonly: true });
+    expect(index.query("SELECT path FROM files WHERE path IN (?, ?)").all(active, archived)).toEqual([{ path: archived }]);
+    index.close();
   });
 
   test("reads Codex rollouts compressed to .jsonl.zst", async () => {
@@ -503,6 +532,23 @@ describe("SessionCatalog search robustness", () => {
       chmodSync(subagents, 0o755);
       chmodSync(offloaded, 0o644);
     }
+  });
+
+  test.each([true, false])("resolves history_base across Codex roots (archived parent %s)", async (archivedParent) => {
+    const { home, catalog } = setup();
+    const active = join(home, ".codex/sessions/2026/07/14");
+    const archived = join(home, ".codex/archived_sessions");
+    mkdirSync(archived);
+    const segment = (id: string, base?: string) => lines([
+      { type: "session_meta", payload: { id, cwd: "/tmp/p", history_base: base ? { thread_id: "base", end_byte_offset: Buffer.byteLength(base) } : undefined } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: id + "needle" }] } },
+    ]);
+    const base = segment("base");
+    writeFileSync(join(archivedParent ? archived : active, "rollout-base.jsonl.zst"), Bun.zstdCompressSync(base + padding));
+    writeFileSync(join(archivedParent ? active : archived, "rollout-tip.jsonl"), segment("tip", base) + padding);
+    const found = await catalog.find({ terms: ["baseneedle", "tipneedle"] });
+    expect(found.results.map(({ id }) => id)).toEqual(["tip"]);
+    expect((await catalog.detail("tip")).messages.map(({ text }) => text)).toEqual(["baseneedle", "tipneedle"]);
   });
 
   test("ANDs terms across the history_base segments of a continued Codex rollout", async () => {

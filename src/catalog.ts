@@ -43,6 +43,7 @@ import {
 } from "./searchIndex.ts";
 import { createTokenizer, tokenizeText } from "./tokenizer.ts";
 
+const LIVE_ROOTS_VERSION = "v2-codex-archived";
 const MIN_SIZE = 2048;
 const MAX_HEAD_LINES = 400;
 const TAIL_CHUNK = 65_536;
@@ -786,6 +787,7 @@ export type IndexBatchJob = {
   archive: boolean;
   items: IndexFileItem[];
   toolOutTokenCap: number;
+  archivedRoot?: string;
   indexed?: [string, ParsedMetadata | null][];
   subagents?: [string, string][];
   agyMeta?: [string, AgySummaryMeta][];
@@ -808,7 +810,7 @@ export function runIndexBatch(job: IndexBatchJob): IndexBatchResult[] {
   const adapter: JsonlAdapter = job.tool === "claude" ? new ClaudeAdapter(job.root, job.archive)
     : job.tool === "pi" ? new PiAdapter(job.root, job.archive)
       : job.tool === "agy" ? AgyAdapter.workerParser(job.root, job.archive, job.agyMeta ?? [])
-        : CodexAdapter.workerParser(job.root, job.archive, job.indexed ?? [], job.subagents ?? []);
+        : CodexAdapter.workerParser(job.root, job.archive, job.indexed ?? [], job.subagents ?? [], job.archivedRoot ?? "");
 
   return job.items.map((item): IndexBatchResult => {
     let metadata: Metadata | null | undefined;
@@ -1156,15 +1158,19 @@ class ClaudeAdapter extends JsonlAdapter {
 class CodexAdapter extends JsonlAdapter {
   readonly tool = "codex" as const;
 
-  static workerParser(root: string, archive: boolean, indexed: [string, ParsedMetadata | null][], subagents: [string, string][]): CodexAdapter {
-    const adapter = new CodexAdapter(root, "", "", null, archive);
+  static workerParser(root: string, archive: boolean, indexed: [string, ParsedMetadata | null][], subagents: [string, string][], archivedRoot = ""): CodexAdapter {
+    const adapter = new CodexAdapter(root, "", "", null, archive, "", archivedRoot);
     adapter.indexedMetadata = new Map(indexed);
     adapter.archiveSubagents = new Map(subagents);
     return adapter;
   }
 
   override indexJob(items: IndexFileItem[], toolOutTokenCap: number): IndexBatchJob {
-    return { ...super.indexJob(items, toolOutTokenCap), indexed: [...this.indexedMetadata], subagents: [...this.archiveSubagents] };
+    return {
+      ...super.indexJob(items, toolOutTokenCap),
+      ...(this.archivedRoot ? { archivedRoot: this.archivedRoot } : {}),
+      indexed: [...this.indexedMetadata], subagents: [...this.archiveSubagents],
+    };
   }
 
   override upstreamSignature(): string {
@@ -1199,10 +1205,23 @@ class CodexAdapter extends JsonlAdapter {
   private namesSignature = "";
   private namesLoaded = false;
   private metadataRevision = "";
-  constructor(root: string, private indexFile: string, private stateFile: string, private codexPath: string | null, private archive = false, private snapshotDirectory = "") { super(root, archive); }
+  constructor(root: string, private indexFile: string, private stateFile: string, private codexPath: string | null, private archive = false, private snapshotDirectory = "", private archivedRoot = "") { super(root, archive); }
+
+  override allowed(path: string): boolean {
+    if (super.allowed(path)) return true;
+    if (this.archive || !this.archivedRoot) return false;
+    const child = relative(resolve(this.archivedRoot), resolve(path));
+    return child !== "" && child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
+  }
 
   discover(): string[] {
-    return this.files(this.archive ? "**/*.jsonl" : "*/*/*/rollout-*.{jsonl,jsonl.zst}");
+    if (this.archive) return this.files("**/*.jsonl");
+    const active = this.files("*/*/*/rollout-*.{jsonl,jsonl.zst}");
+    const archived = this.archivedRoot && existsSync(this.archivedRoot)
+      ? [...new Bun.Glob("**/rollout-*.{jsonl,jsonl.zst}").scanSync({ cwd: this.archivedRoot, absolute: true, dot: true })]
+      : [];
+    this.discoveredCount = active.length + archived.length;
+    return [...active, ...archived];
   }
 
   parse(path: string): ParsedMetadata | null {
@@ -1402,6 +1421,10 @@ class CodexAdapter extends JsonlAdapter {
     const unreadable: Unreadable[] = [];
     const paths = walk(this.root, (parts) => parts.at(-1)!.endsWith(".jsonl") && (this.archive || parts.length === 4 && parts[3]!.startsWith("rollout-")), unreadable)
       .filter((path) => this.allowed(path));
+    if (!this.archive && this.archivedRoot && existsSync(this.archivedRoot)) {
+      paths.push(...walk(this.archivedRoot, (parts) => parts.at(-1)!.endsWith(".jsonl") && parts.at(-1)!.startsWith("rollout-"), unreadable)
+        .filter((path) => this.allowed(path)));
+    }
     // Skip reading 4KB heads for files already known to be main or skip with unchanged stat.
     const toProbe = knownFiles ? paths.filter((path) => {
       const existing = knownFiles.get(resolve(path));
@@ -2058,7 +2081,7 @@ export class SessionCatalog {
     this.liveBindings = [
       { adapter: new ClaudeAdapter(claude), rootId: "claude" },
       { adapter: new CodexAdapter(join(codex, "sessions"), join(codex, "session_index.jsonl"), join(codex, "state_5.sqlite"),
-        this.codexPath), rootId: "codex" },
+        this.codexPath, false, dataDirectory, join(codex, "archived_sessions")), rootId: "codex" },
       { adapter: new PiAdapter(pi), rootId: "pi" },
       { adapter: new AgyAdapter(agyCli, agyLsAddress, agyCsrfToken, false, dataDirectory, "cli"), rootId: "agy-cli" },
       { adapter: new AgyAdapter(agyApp, agyLsAddress, agyCsrfToken, false, dataDirectory, "app"), rootId: "agy-app" },
@@ -2868,6 +2891,9 @@ export class SessionCatalog {
     const seenPaths = new Set<string>(excludeRealPaths ?? []);
     const reports = new Map<Adapter, SourceDiagnostic>();
     const kvUpdates: Record<string, string> = {};
+    if (scope === "live" && (isCold || this.searchIndex.getKv("live_roots_version") !== LIVE_ROOTS_VERSION)) {
+      kvUpdates["live_roots_version"] = LIVE_ROOTS_VERSION;
+    }
     const upstreamChanged = new Map<Adapter, boolean>();
 
     const existingSessionsByPath = new Map<string, StoredSession>();

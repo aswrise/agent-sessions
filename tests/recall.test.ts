@@ -122,7 +122,7 @@ function generate(seed: number): { home: string; owners: GeneratedOwner[] } {
       const orphan = random() < 0.3, parent = orphan ? `gone${serial++}` : id, file: GeneratedFile = { path: "", placed: new Map() };
       if (orphan) owners.push({ orphan: true, threads: [[file]] }); else owner.threads.push([file]);
       if (tool === "codex") {
-        file.path = join(home, ".codex/sessions/2026/07/14", `rollout-kid${serial++}.jsonl`);
+        file.path = join(home, child % 2 ? ".codex/sessions/2026/07/14" : ".codex/archived_sessions", `rollout-kid${serial++}.jsonl`);
         write(file.path, [JSON.stringify({ type: "session_meta", payload: { id: `kid${serial++}`, thread_source: "subagent", parent_thread_id: parent } }), ...records("codex", file)]);
       } else if (tool === "agy") {
         const kidId = `kid${serial++}`;
@@ -163,6 +163,33 @@ function rawContains(file: GeneratedFile, term: string): boolean {
 }
 
 describe("find recall property", () => {
+  test("recalls upstream archived Antigravity app and CLI transcripts without local archive marks", async () => {
+    const home = mkdtempSync(join(tmpdir(), "agy-archived-"));
+    roots.push(home);
+    for (const client of ["antigravity", "antigravity-cli"]) {
+      const root = join(home, ".gemini", client);
+      const logs = join(root, "brain", client, ".system_generated/logs");
+      mkdirSync(logs, { recursive: true });
+      mkdirSync(join(root, "annotations"));
+      writeFileSync(join(root, "annotations", client + ".pbtxt"), 'title:"Saved chat" archived:true\n');
+      writeFileSync(join(logs, "transcript_full.jsonl"), [
+        JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "question" }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", source: "MODEL", content: "archivedagyneedle" }),
+      ].join("\n") + "\n");
+      const db = new Database(join(root, "conversation_summaries.db"), { create: true });
+      db.run("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT)");
+      db.run("INSERT INTO conversation_summaries VALUES (?, 'Saved chat', '[]')", [client]);
+      db.run("CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id, archived UNINDEXED)");
+      db.run("INSERT INTO conversations_fts VALUES (?, 1)", [client]);
+      db.close();
+    }
+    const catalog = new SessionCatalog({ home });
+    const rows = await catalog.list({ fresh: true });
+    expect(rows.map(({ archived }) => archived)).toEqual([false, false]);
+    const found = await catalog.find({ terms: ["archivedagyneedle"] });
+    expect(found.results.map(({ id }) => id).sort()).toEqual(["antigravity", "antigravity-cli"]);
+  });
+
   test("attributes or counts every raw hit and returns exactly the Sessions whose readable events hold every term", async () => {
     for (let seed = Number(process.env.RECALL_FROM ?? 1); seed <= SEEDS; seed++) {
       const { home, owners } = generate(seed), catalog = new SessionCatalog({ home });

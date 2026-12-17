@@ -27,6 +27,7 @@
 #endif
 
 #define INDEX_SCHEMA_VERSION "2"
+#define LIVE_ROOTS_VERSION "v2-codex-archived"
 #define INDEX_CODE_VERSION "v2-fts5-dual"
 #define BUDGET_BYTES (1024LL * 1024LL * 1024LL)
 #define MAX_TOKEN_LEN 64
@@ -1022,6 +1023,7 @@ static bool is_index_fresh(sqlite3 *db, const char *home, const char *data_dir) 
     if (!db_get_kv(db, "schema_version", val, sizeof(val)) || strcmp(val, INDEX_SCHEMA_VERSION) != 0) return false;
     if (!db_get_kv(db, "code_version", val, sizeof(val)) || strcmp(val, INDEX_CODE_VERSION) != 0) return false;
     if (!db_get_kv(db, "archive_indexed", val, sizeof(val)) || strcmp(val, "1") != 0) return false;
+    if (!db_get_kv(db, "live_roots_version", val, sizeof(val)) || strcmp(val, LIVE_ROOTS_VERSION) != 0) return false;
 
     char marker[PATH_MAX];
     snprintf(marker, sizeof(marker), "%s/.live-sync-ok", data_dir);
@@ -1048,14 +1050,19 @@ static bool is_index_fresh(sqlite3 *db, const char *home, const char *data_dir) 
     const char *rel_paths[] = {
         ".claude/projects",
         ".codex/sessions",
+        ".codex/archived_sessions",
         ".codex/session_index.jsonl",
         ".codex/state_5.sqlite",
         ".codex/state_5.sqlite-wal",
         ".pi/agent/sessions",
         ".gemini/antigravity-cli/conversations",
         ".gemini/antigravity-cli/brain",
+        ".gemini/antigravity-cli/annotations",
+        ".gemini/antigravity-cli/conversation_summaries.db",
+        ".gemini/antigravity-cli/conversation_summaries.db-wal",
         ".gemini/antigravity/conversations",
         ".gemini/antigravity/brain",
+        ".gemini/antigravity/annotations",
         ".gemini/antigravity/conversation_summaries.db",
         ".gemini/antigravity/conversation_summaries.db-wal",
     };
