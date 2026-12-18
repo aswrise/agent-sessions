@@ -84,7 +84,8 @@ Session ID 可以缩写为任意不重复的前缀。
 | 命令 | 用途 |
 | --- | --- |
 | `sessions list -n 30` | 列出所有工具、所有项目中的最近 Session |
-| `sessions list claude` | 只看 `claude`、`codex` 或 `pi` |
+| `sessions list claude` | 只看 `claude`、`codex`、`pi`、`agy` 或 `chatgpt` |
+| `sessions sync chatgpt` | 镜像本机账号的 ChatGPT Work（`conversation_origin = 'tpp'`）活跃与归档会话（严格排除普通个人 ChatGPT） |
 | `sessions find launchctl plist --since 14d --cwd .` | 找出同时包含全部词的 Session，范围含标题、消息、工具调用与输出、子线程；另有 `--until`、`--tool claude,codex,pi`、`--self`、`-n`、`--json` |
 | `sessions show 48e17d64` | 查看一个完整 Transcript |
 | `sessions show 48e17d64 launchctl` | 只看命中附近的窗口（`-C 2`、`--chars 300`、`-n 8`） |
@@ -210,6 +211,7 @@ Agent Sessions 直接读取本地文件，不会上传 Transcript 数据。
 | Claude Code | `~/.claude/projects/<路径-slug>/*.jsonl` |
 | Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` 及只读索引 |
 | pi | `~/.pi/agent/sessions/<路径-slug>/*.jsonl` |
+| ChatGPT Work（`chatgpt`） | `~/.local/share/session-snapshots/chatgpt-mirror/*.jsonl.zst`（基于 `~/.codex/auth.json` 与只读 `codex.db` 同步 `tpp` 活跃与归档会话，不拉取普通个人 ChatGPT） |
 
 扫描、检索和详情不会修改源 Session。明确改名时会按各工具的本地命名方式
 写入。标记、备注、状态和归档保存在 `stars.json`。POSIX 下该文件位于
@@ -220,13 +222,16 @@ Agent Sessions 直接读取本地文件，不会上传 Transcript 数据。
 
 ## 从源码构建
 
-安装 Bun 1.4.4 和 `rg` 后执行：
+安装 Bun 1.4.4、`rg` 和 `zstd`（用于 `.jsonl.zst` 与 ChatGPT Work 镜像）后执行：
 
 ```bash
 bun install --frozen-lockfile
 bun run compile
 install -m 755 build/sessions ~/.local/bin/sessions
+install -m 755 build/sessions-core ~/.local/bin/sessions-core
 ```
+
+新机器装好后，若已登录 Codex（存在 `~/.codex/auth.json` 且终端可访问 `chatgpt.com`），可运行一次 `sessions sync chatgpt` 立刻拉齐 ChatGPT Work 会话；之后日常检索也会在后台自动增量同步。
 
 较老且不支持 AVX2 的 x64 CPU 可构建对应 baseline target：
 

@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, renameSync 
 import { basename, dirname, join } from "node:path";
 import { SessionCatalog } from "./catalog.ts";
 import { homeDirectory } from "./paths.ts";
-import { startServer } from "./server.ts";
+import { startServer, type EmbeddedAssets } from "./server.ts";
 
 export type DashboardState = { pid: number; port: number; nonce: string };
 type StartOptions = {
@@ -120,9 +120,15 @@ export async function stopDashboard(options: { stateDir?: string } = {}): Promis
   return true;
 }
 
-export async function serveResident(options: { port: number; nonce: string; stateFile: string; html?: string }): Promise<void> {
+export async function serveResident(options: { port: number; nonce: string; stateFile: string; html?: string; assets?: EmbeddedAssets }): Promise<void> {
   const catalog = new SessionCatalog();
-  const server = startServer({ catalog, port: options.port, nonce: options.nonce, ...(options.html === undefined ? {} : { html: options.html }) });
+  const server = startServer({
+    catalog,
+    port: options.port,
+    nonce: options.nonce,
+    ...(options.html === undefined ? {} : { html: options.html }),
+    ...(options.assets === undefined ? {} : { assets: options.assets }),
+  });
   const state: DashboardState = { pid: process.pid, port: server.port!, nonce: options.nonce };
   writeState(options.stateFile, state);
   const shutdown = () => {

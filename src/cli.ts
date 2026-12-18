@@ -2,6 +2,7 @@
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { Excerpt, ExcerptSpec, SessionCatalog, SessionQuery } from "./catalog.ts";
+import { shouldTriggerBackgroundChatGptSync, syncChatGptWork } from "./chatgptSync.ts";
 import { isTool, toolLabel, type MatchKind, type SearchCoverage, type SearchHit, type SearchResult, type Session, type Tool } from "./contracts.ts";
 import { binaryStamp, runViaDaemon, serveCliDaemon } from "./daemon.ts";
 import { primaryAction, withResumeCommand } from "./resume.ts";
@@ -12,12 +13,13 @@ const HELP = `Agent Sessions
 
 Usage:
   sessions                         print the active-session snapshot
-  sessions list [-n 20] [claude|codex|pi|agy] [--json]
-  sessions find <term>... [--since 7d|24h|2026-11-01] [--until ...] [--tool claude,codex,pi,agy]
+  sessions list [-n 20] [claude|codex|pi|agy|chatgpt] [--json]
+  sessions find <term>... [--since 7d|24h|2026-11-01] [--until ...] [--tool claude,codex,pi,agy,chatgpt]
                 [--cwd <path>] [--sort relevance|time] [--self] [-n 20] [--json]
   sessions show <id-prefix> [--json]
   sessions show <id-prefix> <term>... [-C 2] [--chars 300] [-n 8] [--json]
   sessions show <id-prefix> --at [<thread>:]<n>[-<m>] [-C 0] [--chars 300] [--json]
+  sessions sync [chatgpt] [--force] [--limit N] [--quiet] [--json]
   sessions index [--status | --rebuild | --optimize] [--json]
   sessions star <id-prefix> [note]
   sessions unstar <id-prefix>
@@ -179,6 +181,71 @@ function internal(args: string[], name: string): string {
   return value;
 }
 
+function maybeSpawnBackgroundChatGptSync(): void {
+  if (process.env.AGENT_SESSIONS_NO_AUTO_SYNC === "1") return;
+  const userHome = home();
+  const dataDir = userDataDirectory(userHome);
+  if (!shouldTriggerBackgroundChatGptSync(userHome, dataDir)) return;
+  try {
+    const isBunRuntime = process.execPath.endsWith("/bun") || process.execPath === "bun";
+    const cmd = isBunRuntime
+      ? [process.execPath, process.argv[1]!, "sync", "chatgpt", "--quiet"]
+      : [process.execPath, "sync", "chatgpt", "--quiet"];
+    const child = Bun.spawn(cmd, {
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+      env: { ...process.env, AGENT_SESSIONS_NO_AUTO_SYNC: "1" },
+    });
+    child.unref();
+  } catch {}
+}
+
+async function runSyncCommand(rawArgs: string[]): Promise<number> {
+  const args = [...rawArgs];
+  const json = flag(args, "--json");
+  const quiet = flag(args, "--quiet");
+  const force = flag(args, "--force");
+  const noArchived = flag(args, "--no-archived");
+  const limit = integer(args, "--limit");
+  const target = args.shift() ?? "chatgpt";
+  if (target !== "chatgpt") throw new Error(`不支持的同步源: ${target}（当前支持 chatgpt）`);
+
+  const userHome = home();
+  const dataDir = userDataDirectory(userHome);
+  const started = performance.now();
+  const summary = await syncChatGptWork({
+    home: userHome,
+    dataDirectory: dataDir,
+    force,
+    includeArchived: !noArchived,
+    ...(limit === undefined ? {} : { limit }),
+  });
+
+  if (summary.fetched > 0) {
+    const { SessionCatalog } = await import("./catalog.ts");
+    const catalog = new SessionCatalog({ home: userHome, dataDirectory: dataDir });
+    try { await catalog.indexStatus(); } finally { catalog.close(); }
+  }
+
+  const elapsedMs = Math.round(performance.now() - started);
+  if (json) {
+    console.log(JSON.stringify({ ...summary, elapsed_ms: elapsedMs }, null, 2));
+  } else if (!quiet) {
+    if (summary.authError) {
+      console.error(`ChatGPT Work 同步受阻: ${summary.authError}`);
+    } else if (summary.skipped) {
+      console.log(`ChatGPT Work 同步跳过（${summary.reason ?? "无变更"}，${elapsedMs}ms）`);
+    } else {
+      console.log(
+        `ChatGPT Work 同步完成（${elapsedMs}ms）：发现活跃 ${summary.activeDiscovered} + 归档 ${summary.archivedDiscovered}，新增/更新 ${summary.fetched}，复用 ${summary.reused}，失败 ${summary.failed}`,
+      );
+      for (const err of summary.errors.slice(0, LISTED)) console.error(`  ! ${err}`);
+    }
+  }
+  return summary.authError ? 1 : 0;
+}
+
 const DAEMON_COMMANDS = new Set(["find", "show", "list", "index"]);
 
 function daemonCandidateCommand(argv: string[]): string | undefined {
@@ -216,6 +283,7 @@ async function executeWithCatalog(catalog: SessionCatalog, rawArgs: string[], io
       ...(parsedTools ? { tools: parsedTools } : {}), ...(cwd ? { cwd: resolve(io.cwd, cwd) } : {}), ...(sort ? { sort } : {}),
       ...(caller && !self ? { exclude: [caller] } : {}) };
     const { total, results, coverage } = await catalog.find(query, n);
+    maybeSpawnBackgroundChatGptSync();
     reportSources(catalog, verbose, io);
     if (json) { io.out(JSON.stringify({ total, results: results.map((row) => withResumeCommand(row)), coverage }, null, 2)); return 0; }
     if (!results.length) io.out(`没有匹配的 session（${coverageLine(coverage)}）`);
@@ -298,7 +366,7 @@ async function executeWithCatalog(catalog: SessionCatalog, rawArgs: string[], io
   io.err(HELP); return 1;
 }
 
-export async function main(argv = process.argv.slice(2), options: { html?: string } = {}): Promise<number> {
+export async function main(argv = process.argv.slice(2), options: { html?: string; assets?: Record<string, { contentType: string; body: string }> } = {}): Promise<number> {
   try {
     const args = [...argv];
     if (!args.length) {
@@ -308,13 +376,27 @@ export async function main(argv = process.argv.slice(2), options: { html?: strin
     }
     if (args[0] !== "_serve" && args[0] !== "_daemon" && args.some((arg) => arg === "-h" || arg === "--help")) { console.log(HELP); return 0; }
     if (args[0] === "--version") { console.log(`sessions ${packageJson.version}`); return 0; }
+    if (args[0] === "sync") {
+      return await runSyncCommand(args.slice(1));
+    }
     if (args[0] === "_serve") {
       const { serveResident } = await import("./lifecycle.ts");
       let html = options.html;
-      if (html === undefined) {
-        try { html = (await import("../build/generated-html.ts")).INDEX_HTML; } catch {}
+      let assets = options.assets;
+      if (html === undefined || assets === undefined) {
+        try {
+          const generated = await import("../build/generated-html.ts");
+          if (html === undefined) html = generated.INDEX_HTML;
+          if (assets === undefined) assets = generated.EMBEDDED_ASSETS;
+        } catch {}
       }
-      await serveResident({ port: Number(internal(args, "--port")), nonce: internal(args, "--nonce"), stateFile: internal(args, "--state"), ...(html === undefined ? {} : { html }) });
+      await serveResident({
+        port: Number(internal(args, "--port")),
+        nonce: internal(args, "--nonce"),
+        stateFile: internal(args, "--state"),
+        ...(html === undefined ? {} : { html }),
+        ...(assets === undefined ? {} : { assets }),
+      });
       return 0;
     }
     if (args[0] === "_daemon") {

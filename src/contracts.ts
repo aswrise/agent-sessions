@@ -1,9 +1,9 @@
 import { sourceCopy } from "./sourceCopy.ts";
 
-export const TOOLS = ["claude", "codex", "pi", "agy"] as const;
+export const TOOLS = ["claude", "codex", "pi", "agy", "chatgpt"] as const;
 export type Tool = (typeof TOOLS)[number];
 
-export const SESSION_CLIENTS = ["cli", "app"] as const;
+export const SESSION_CLIENTS = ["cli", "app", "work"] as const;
 export type SessionClient = (typeof SESSION_CLIENTS)[number];
 
 export const STATUSES = ["", "todo", "in progress", "review", "blocked", "done", "archived"] as const;

@@ -32,17 +32,45 @@ export const CHECK_CODE_ICON_SVG =
 
 const MAX_PROGRESS_LENGTH = 180;
 
+const MERMAID_HEADER_RE = /^(?:flowchart|graph)\s+(?:TB|TD|BT|RL|LR)\b|^sequenceDiagram\b|^stateDiagram(?:-v2)?\b|^classDiagram\b|^erDiagram\b/i;
+
+function decodeHtmlEntitiesForDetect(raw: string): string {
+  return raw
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+function isMermaidBlock(attrs: string, innerHtml: string): boolean {
+  if (/\blanguage-mermaid\b/i.test(attrs)) return true;
+  if (/\blanguage-[a-z0-9_-]+\b/i.test(attrs)) return false;
+  const firstLine = decodeHtmlEntitiesForDetect(innerHtml).trimStart().split(/\r?\n/, 1)[0]?.trim() ?? "";
+  return MERMAID_HEADER_RE.test(firstLine);
+}
+
 export function enhanceMarkdownHtml(rawHtml: string): string {
   const withTables = rawHtml
     .replace(/<table>/g, '<div class="md-table-wrap"><table>')
     .replace(/<\/table>/g, "</table></div>");
-  return withTables
-    .replace(
-      /<pre><code([^>]*)>/g,
-      (_match, attrs: string) =>
-        `<div class="code-block"><button type="button" class="code-copy" data-copy-code title="复制代码" aria-label="复制代码">${COPY_CODE_ICON_SVG}</button><pre><code${attrs}>`,
-    )
-    .replace(/<\/code><\/pre>/g, "</code></pre></div>");
+  return withTables.replace(
+    /<pre><code([^>]*)>([\s\S]*?)<\/code><\/pre>/g,
+    (_match, attrs: string, inner: string) => {
+      if (isMermaidBlock(attrs, inner)) {
+        return (
+          `<div class="code-block mermaid-block" data-mermaid-state="pending">` +
+          `<div class="mermaid-toolbar">` +
+          `<button type="button" class="mermaid-toggle" data-mermaid-toggle aria-pressed="false" title="切换源码与图表">源码</button>` +
+          `<button type="button" class="code-copy" data-copy-code title="复制代码" aria-label="复制代码">${COPY_CODE_ICON_SVG}</button>` +
+          `</div>` +
+          `<div class="mermaid-stage" aria-label="Mermaid 图表"></div>` +
+          `<pre><code${attrs}>${inner}</code></pre></div>`
+        );
+      }
+      return `<div class="code-block"><button type="button" class="code-copy" data-copy-code title="复制代码" aria-label="复制代码">${COPY_CODE_ICON_SVG}</button><pre><code${attrs}>${inner}</code></pre></div>`;
+    },
+  );
 }
 
 function collapsePreview(text: string): string {
@@ -133,7 +161,8 @@ function isShortProgressMessage(message: RenderedMessage): boolean {
   return (
     message.text.length <= MAX_PROGRESS_LENGTH &&
     !message.html.includes("<table>") &&
-    !message.html.includes("<pre>")
+    !message.html.includes("<pre>") &&
+    !message.html.includes("math-block")
   );
 }
 

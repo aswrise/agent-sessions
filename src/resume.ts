@@ -25,6 +25,7 @@ function args({ tool, id, session_id, model = "", thinking_level = "" }: ResumeI
 }
 
 export function formatResumeCommand(input: ResumeInput, platform: NodeJS.Platform = process.platform): string {
+  if (input.tool === "chatgpt") return `https://chatgpt.com/c/${input.session_id ?? input.id}`;
   const command = args(input);
   rejectNul([input.cwd, ...command]);
   if (platform === "win32")
@@ -33,7 +34,9 @@ export function formatResumeCommand(input: ResumeInput, platform: NodeJS.Platfor
 }
 
 export function primaryAction(input: ResumeInput, platform: NodeJS.Platform = process.platform): PrimaryAction {
-  return input.primary_action ?? { kind: "resume", value: formatResumeCommand(input, platform) };
+  if (input.primary_action) return input.primary_action;
+  if (input.tool === "chatgpt") return { kind: "path", value: `https://chatgpt.com/c/${input.session_id ?? input.id}` };
+  return { kind: "resume", value: formatResumeCommand(input, platform) };
 }
 
 export function withResumeCommand<T extends ResumeInput>(input: T, platform: NodeJS.Platform = process.platform): T & { resume_command?: string } {

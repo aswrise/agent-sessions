@@ -340,7 +340,7 @@ function storedSessionEqual(a: StoredSession, b: StoredSession): boolean {
 }
 
 export function buildMetaFtsInput(session: StoredSession, starNote = "", localName = ""): MetaFtsInput {
-  const displayName = session.tool === "codex" || session.tool === "agy"
+  const displayName = session.tool === "codex" || session.tool === "agy" || session.tool === "chatgpt"
     ? session.name || localName
     : localName || session.name;
   const tier1Raw = [displayName, starNote, session.first_msg].filter(Boolean).join(" ");

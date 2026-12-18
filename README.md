@@ -89,7 +89,8 @@ Session IDs may be shortened to any unique prefix.
 | Command | Purpose |
 | --- | --- |
 | `sessions list -n 30` | List recent Sessions across all tools and projects |
-| `sessions list claude` | Limit results to `claude`, `codex`, or `pi` |
+| `sessions list claude` | Limit results to `claude`, `codex`, `pi`, `agy`, or `chatgpt` |
+| `sessions sync chatgpt` | Mirror ChatGPT Work (`conversation_origin = 'tpp'`) active + archived sessions locally (excludes personal ChatGPT) |
 | `sessions find launchctl plist --since 14d --cwd .` | Find Sessions containing every term in titles, messages, tool calls and output, or child threads; `--until`, `--tool claude,codex,pi`, `--self`, `-n`, `--json` |
 | `sessions show 48e17d64` | Show one complete Transcript |
 | `sessions show 48e17d64 launchctl` | Show only windows around hits (`-C 2`, `--chars 300`, `-n 8`) |
@@ -233,6 +234,7 @@ Agent Sessions reads local files directly and does not upload Transcript data.
 | Claude Code | `~/.claude/projects/<path-slug>/*.jsonl` |
 | Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` plus read-only indexes |
 | pi | `~/.pi/agent/sessions/<path-slug>/*.jsonl` |
+| ChatGPT Work (`chatgpt`) | `~/.local/share/session-snapshots/chatgpt-mirror/*.jsonl.zst` (mirrored from `codex.db` `tpp` active threads + `is_archived=true&conversation_origin=tpp` via `~/.codex/auth.json`; personal ChatGPT active & archived sessions are never fetched) |
 
 Scanning, search, and detail do not modify source Sessions. Explicit rename
 follows each tool's local naming behavior. Stars, notes, statuses, and archives
@@ -244,13 +246,16 @@ Back up `stars.json` if those annotations matter to you.
 
 ## Build from source
 
-Install Bun 1.4.4 and `rg`, then run:
+Install Bun 1.4.4, `rg`, and `zstd` (for `.jsonl.zst` / ChatGPT Work mirrors), then run:
 
 ```bash
 bun install --frozen-lockfile
 bun run compile
 install -m 755 build/sessions ~/.local/bin/sessions
+install -m 755 build/sessions-core ~/.local/bin/sessions-core
 ```
+
+To populate ChatGPT Work sessions immediately on a new machine (requires Codex login in `~/.codex/auth.json` and network access to `chatgpt.com`), run `sessions sync chatgpt` once; subsequent runs also trigger background sync automatically.
 
 For an older x64 CPU without AVX2, build the matching baseline target:
 

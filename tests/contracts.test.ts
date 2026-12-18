@@ -3,8 +3,8 @@ import { isSessionClient, isSessionView, isStatus, isTool, parseDashboardSetting
 
 describe("shared contracts", () => {
   test("accept only supported tools, clients, and statuses", () => {
-    expect(TOOLS).toEqual(["claude", "codex", "pi", "agy"]);
-    expect(SESSION_CLIENTS).toEqual(["cli", "app"]);
+    expect(TOOLS).toEqual(["claude", "codex", "pi", "agy", "chatgpt"]);
+    expect(SESSION_CLIENTS).toEqual(["cli", "app", "work"]);
     expect(STATUSES).toEqual(["", "todo", "in progress", "review", "blocked", "done", "archived"]);
     expect(isTool("codex")).toBe(true);
     expect(isTool("agy")).toBe(true);

@@ -23,6 +23,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import packageJson from "../package.json" with { type: "json" };
+import { chatgptMirrorDirectory } from "./chatgptSync.ts";
 import { parseDashboardSettings, type DashboardSettings, isStatus, type EventKind, type SearchCoverage, type SearchResult, type SessionClient, type SessionEvent, type MarkPatch, type Session, type SessionStatus, type SourceDiagnostic, type Tool, type Transcript, type TranscriptMessage } from "./contracts.ts";
 import { homeDirectory, readText, userDataDirectory } from "./paths.ts";
 import { archiveAction } from "./resume.ts";
@@ -43,7 +44,7 @@ import {
 } from "./searchIndex.ts";
 import { createTokenizer, tokenizeText } from "./tokenizer.ts";
 
-const LIVE_ROOTS_VERSION = "v2-codex-archived";
+const LIVE_ROOTS_VERSION = "v3-chatgpt-work-2";
 const MIN_SIZE = 2048;
 const MAX_HEAD_LINES = 400;
 const TAIL_CHUNK = 65_536;
@@ -59,6 +60,7 @@ const TAIL_NEEDLES: Record<Tool, Buffer[]> = {
   codex: [Buffer.from('"model":"'), Buffer.from('"turn_context"')],
   pi: [Buffer.from('"modelId"'), Buffer.from('"model"')],
   agy: [Buffer.from('"model":"')],
+  chatgpt: [Buffer.from('"model":"')],
 };
 
 const INDEX_CODE_VERSION = "v2-fts5-dual";
@@ -815,7 +817,8 @@ export function runIndexBatch(job: IndexBatchJob): IndexBatchResult[] {
   const adapter: JsonlAdapter = job.tool === "claude" ? new ClaudeAdapter(job.root, job.archive)
     : job.tool === "pi" ? new PiAdapter(job.root, job.archive)
       : job.tool === "agy" ? AgyAdapter.workerParser(job.root, job.archive, job.agyMeta ?? [])
-        : CodexAdapter.workerParser(job.root, job.archive, job.indexed ?? [], job.subagents ?? [], job.archivedRoot ?? "");
+        : job.tool === "chatgpt" ? new ChatGptAdapter(job.root, job.archive)
+          : CodexAdapter.workerParser(job.root, job.archive, job.indexed ?? [], job.subagents ?? [], job.archivedRoot ?? "");
 
   return job.items.map((item): IndexBatchResult => {
     let metadata: Metadata | null | undefined;
@@ -1576,6 +1579,68 @@ class PiAdapter extends JsonlAdapter {
   }
 }
 
+class ChatGptAdapter extends JsonlAdapter {
+  readonly tool = "chatgpt" as const;
+  readonly client = "work" as const;
+  readonly minSize = 1;
+  constructor(root: string, archive = false) { super(root, archive); }
+
+  discover(): string[] {
+    return this.files("*.jsonl.zst");
+  }
+
+  parse(path: string): ParsedMetadata | null {
+    return withHeadLines(path, 32, (lines) => {
+      const meta = parseRecord(lines.next() ?? "");
+      const id = meta && stringValue(meta.id);
+      if (!meta || meta.type !== "meta" || meta.origin !== "tpp" || !id) return null;
+      let first = "";
+      for (const line of lines) {
+        if (!line.includes('"user"')) continue;
+        const record = parseRecord(line);
+        if (record?.type === "user") {
+          const text = stringValue(record.text).trim();
+          if (text) { first = text; break; }
+        }
+      }
+      const createdAt = typeof meta.created_at === "number" && Number.isFinite(meta.created_at) ? meta.created_at : undefined;
+      const model = stringValue(meta.model);
+      return {
+        id,
+        cwd: stringValue(meta.cwd) || "?",
+        first_msg: first || stringValue(meta.title).trim(),
+        birth: createdAt,
+        upstream_name: stringValue(meta.title).trim(),
+        ...(model ? { model } : {}),
+      };
+    });
+  }
+
+  loadNames(): Map<string, string> { return new Map(); }
+
+  protected override projectable(line: string): boolean {
+    return !line.includes('"type":"meta"');
+  }
+
+  project(record: Json): Projected[] {
+    const kind = stringValue(record.type);
+    const text = stringValue(record.text).trim();
+    if (!text) return [];
+    if (kind === "user" || kind === "assistant" || kind === "thinking") {
+      return [{ kind, text }];
+    }
+    if (kind === "tool_call" || kind === "tool_output") {
+      const tool = stringValue(record.tool);
+      return [{ kind, text, ...(tool ? { tool } : {}) }];
+    }
+    return [];
+  }
+
+  async rename(): Promise<void> {
+    throw new CatalogError("invalid", "ChatGPT Work 会话暂不支持本地重命名");
+  }
+}
+
 function unescapePbtxtString(raw: string): string {
   const bytes: number[] = [];
   for (let i = 0; i < raw.length; i++) {
@@ -2090,6 +2155,7 @@ export class SessionCatalog {
       { adapter: new PiAdapter(pi), rootId: "pi" },
       { adapter: new AgyAdapter(agyCli, agyLsAddress, agyCsrfToken, false, dataDirectory, "cli"), rootId: "agy-cli" },
       { adapter: new AgyAdapter(agyApp, agyLsAddress, agyCsrfToken, false, dataDirectory, "app"), rootId: "agy-app" },
+      { adapter: new ChatGptAdapter(chatgptMirrorDirectory(dataDirectory)), rootId: "chatgpt" },
     ];
     this.bindings = this.liveBindings;
     this.sourcesFile = options.sourcesFile ?? environment.AGENT_SESSIONS_SOURCES_FILE ?? join(userDataDirectory(home, options.environment, options.platform), "sources.json");
@@ -2665,8 +2731,9 @@ export class SessionCatalog {
       if (!binding) {
         const adapter = root.tool === "claude" ? new ClaudeAdapter(root.path, true)
           : root.tool === "pi" ? new PiAdapter(root.path, true)
-          : root.tool === "agy" ? new AgyAdapter(root.path, null, null, true, this.dataDirectory)
-          : new CodexAdapter(root.path, join(root.path, "session_index.jsonl"), join(root.path, "state_5.sqlite"), null, true, this.dataDirectory);
+            : root.tool === "agy" ? new AgyAdapter(root.path, null, null, true, this.dataDirectory)
+              : root.tool === "chatgpt" ? new ChatGptAdapter(root.path, true)
+                : new CodexAdapter(root.path, join(root.path, "session_index.jsonl"), join(root.path, "state_5.sqlite"), null, true, this.dataDirectory);
         binding = { adapter, source, rootId: root.id };
       } else binding.source = source;
       retained.set(key, binding);
@@ -2680,7 +2747,7 @@ export class SessionCatalog {
 
   private hydrateSession(stored: StoredSession, marks: Marks): Session {
     const mark = marks[stored.id];
-    const name = stored.tool === "codex" || stored.tool === "agy"
+    const name = stored.tool === "codex" || stored.tool === "agy" || stored.tool === "chatgpt"
       ? stored.name || mark?.name || ""
       : mark?.name || stored.name;
     return {
@@ -3071,15 +3138,17 @@ export class SessionCatalog {
       const upstream = result
         ? (meta.upstream_name || rootName || "")
         : (upDirty && rootName ? rootName : (meta.upstream_name || rootName || ""));
-      const agyClient = !file.source && file.adapter instanceof AgyAdapter ? file.adapter.client : undefined;
+      const adapterClient = !file.source && (file.adapter instanceof AgyAdapter || file.adapter instanceof ChatGptAdapter)
+        ? file.adapter.client
+        : undefined;
       const primaryAction = file.source
         ? archiveAction({ tool: file.adapter.tool, cwd: meta.cwd, path: file.path }, file.source, archiveRoots, join(this.home, ".pi", "agent", "sessions"), this.platform)
-        : agyClient === "app" ? { kind: "path" as const, value: file.path } : undefined;
+        : adapterClient === "app" ? { kind: "path" as const, value: file.path } : undefined;
 
       const stored: StoredSession = {
         id,
         tool: file.adapter.tool,
-        ...(agyClient ? { client: agyClient } : {}),
+        ...(adapterClient ? { client: adapterClient } : {}),
         source_kind: isArchive ? "archive" : "live",
         ...(file.source ? {
           source_id: file.source.id,

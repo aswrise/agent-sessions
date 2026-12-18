@@ -28,7 +28,7 @@
 #endif
 
 #define INDEX_SCHEMA_VERSION "2"
-#define LIVE_ROOTS_VERSION "v2-codex-archived"
+#define LIVE_ROOTS_VERSION "v3-chatgpt-work-2"
 #define INDEX_CODE_VERSION "v2-fts5-dual"
 #define BUDGET_BYTES (1024LL * 1024LL * 1024LL)
 #define MAX_TOKEN_LEN 64
@@ -43,12 +43,13 @@ static const char *HELP_TEXT =
     "\n"
     "Usage:\n"
     "  sessions                         print the active-session snapshot\n"
-    "  sessions list [-n 20] [claude|codex|pi|agy] [--json]\n"
-    "  sessions find <term>... [--since 7d|24h|2026-11-01] [--until ...] [--tool claude,codex,pi,agy]\n"
+    "  sessions list [-n 20] [claude|codex|pi|agy|chatgpt] [--json]\n"
+    "  sessions find <term>... [--since 7d|24h|2026-11-01] [--until ...] [--tool claude,codex,pi,agy,chatgpt]\n"
     "                [--cwd <path>] [--sort relevance|time] [--self] [-n 20] [--json]\n"
     "  sessions show <id-prefix> [--json]\n"
     "  sessions show <id-prefix> <term>... [-C 2] [--chars 300] [-n 8] [--json]\n"
     "  sessions show <id-prefix> --at [<thread>:]<n>[-<m>] [-C 0] [--chars 300] [--json]\n"
+    "  sessions sync [chatgpt] [--force] [--limit N] [--quiet] [--json]\n"
     "  sessions index [--status | --rebuild | --optimize] [--json]\n"
     "  sessions star <id-prefix> [note]\n"
     "  sessions unstar <id-prefix>\n"
@@ -167,6 +168,10 @@ static double now_ms(void) {
 
 static double stat_mtime_ms(const struct stat *st) {
     return (double)st->st_mtimespec.tv_sec * 1000.0 + (double)st->st_mtimespec.tv_nsec / 1e6;
+}
+
+static double stat_ctime_ms(const struct stat *st) {
+    return (double)st->st_ctimespec.tv_sec * 1000.0 + (double)st->st_ctimespec.tv_nsec / 1e6;
 }
 
 static const char *get_home_dir(void) {
@@ -1109,6 +1114,10 @@ static bool is_index_fresh(sqlite3 *db, const char *home, const char *data_dir) 
             entries_newer_than(p, sync_ms, ANNOTATION_FILES)) return false;
     }
 
+    /* Check local ChatGPT Work mirror directory (never stat codex.db-wal here to keep fast path hot) */
+    snprintf(p, sizeof(p), "%s/chatgpt-mirror", data_dir);
+    if (path_newer_than(p, sync_ms)) return false;
+
     /* Quick stat check on indexed live files to detect in-place edits or deletions */
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db, "SELECT path, signature FROM files WHERE scope = 'live' AND role != 'skip'", -1, &st, NULL) != SQLITE_OK) {
@@ -1127,7 +1136,7 @@ static bool is_index_fresh(sqlite3 *db, const char *home, const char *data_dir) 
             clean = false;
             break;
         }
-        if (stat_mtime_ms(&fst) > sync_ms) { clean = false; break; }
+        if (stat_mtime_ms(&fst) > sync_ms || stat_ctime_ms(&fst) > sync_ms || access(fpath, R_OK) != 0) { clean = false; break; }
     }
     sqlite3_finalize(st);
     return clean;
@@ -2074,10 +2083,15 @@ static void sb_append_posix_quoted(StrBuf *sb, const char *val) {
 static char *format_resume_cmd(const SessionRow *s) {
     StrBuf sb;
     sb_init(&sb);
+    const char *id = (s->session_id && s->session_id[0]) ? s->session_id : s->id;
+    if (strcmp(s->tool, "chatgpt") == 0) {
+        sb_append_str(&sb, "https://chatgpt.com/c/");
+        sb_append_str(&sb, id);
+        return sb.data;
+    }
     sb_append_str(&sb, "cd -- ");
     sb_append_posix_quoted(&sb, s->cwd);
     sb_append_str(&sb, " && ");
-    const char *id = (s->session_id && s->session_id[0]) ? s->session_id : s->id;
     if (strcmp(s->tool, "codex") == 0) {
         sb_append_str(&sb, "codex resume ");
         sb_append_posix_quoted(&sb, id);
@@ -2213,9 +2227,9 @@ static int try_native_find(sqlite3 *db, const char *home, const char *data_dir, 
     if (raw_nterms == 0) return -1;
 
     /* Tool filter mask */
-    bool allow_claude = true, allow_codex = true, allow_pi = true, allow_agy = true;
+    bool allow_claude = true, allow_codex = true, allow_pi = true, allow_agy = true, allow_chatgpt = true;
     if (tools_opt) {
-        allow_claude = allow_codex = allow_pi = allow_agy = false;
+        allow_claude = allow_codex = allow_pi = allow_agy = allow_chatgpt = false;
         char *copy = xstrdup(tools_opt);
         char *tok = strtok(copy, ",");
         while (tok) {
@@ -2223,6 +2237,7 @@ static int try_native_find(sqlite3 *db, const char *home, const char *data_dir, 
             else if (strcmp(tok, "codex") == 0) allow_codex = true;
             else if (strcmp(tok, "pi") == 0) allow_pi = true;
             else if (strcmp(tok, "agy") == 0) allow_agy = true;
+            else if (strcmp(tok, "chatgpt") == 0) allow_chatgpt = true;
             else { free(copy); return -1; }
             tok = strtok(NULL, ",");
         }
@@ -2302,7 +2317,8 @@ static int try_native_find(sqlite3 *db, const char *home, const char *data_dir, 
             const char *cwd = (const char *)sqlite3_column_text(st, 12);
             if (!id || !tool || !cwd) continue;
             if ((strcmp(tool, "claude") == 0 && !allow_claude) || (strcmp(tool, "codex") == 0 && !allow_codex) ||
-                (strcmp(tool, "pi") == 0 && !allow_pi) || (strcmp(tool, "agy") == 0 && !allow_agy)) continue;
+                (strcmp(tool, "pi") == 0 && !allow_pi) || (strcmp(tool, "agy") == 0 && !allow_agy) ||
+                (strcmp(tool, "chatgpt") == 0 && !allow_chatgpt)) continue;
             if (cwd_opt && strcmp(cwd, cwd_abs) != 0 && strncmp(cwd, cwd_prefix, strlen(cwd_prefix)) != 0) continue;
             if (caller && strcmp(id, caller) == 0) continue;
 
@@ -2336,7 +2352,7 @@ static int try_native_find(sqlite3 *db, const char *home, const char *data_dir, 
             s->primary_action_json = sqlite3_column_text(st, 21) ? xstrdup((const char *)sqlite3_column_text(st, 21)) : NULL;
 
             const MarkEntry *m = marks_find(&marks, s->id);
-            const char *raw_name = (strcmp(s->tool, "codex") == 0 || strcmp(s->tool, "agy") == 0)
+            const char *raw_name = (strcmp(s->tool, "codex") == 0 || strcmp(s->tool, "agy") == 0 || strcmp(s->tool, "chatgpt") == 0)
                 ? (s->name[0] ? s->name : (m && m->name ? m->name : ""))
                 : (m && m->name && m->name[0] ? m->name : s->name);
             s->display_name = collapse_and_limit(raw_name, 120, false);
@@ -2402,7 +2418,8 @@ static int try_native_find(sqlite3 *db, const char *home, const char *data_dir, 
                 const char *tool = (const char *)sqlite3_column_text(st, 6);
                 if (!tool) continue;
                 if ((strcmp(tool, "claude") == 0 && !allow_claude) || (strcmp(tool, "codex") == 0 && !allow_codex) ||
-                    (strcmp(tool, "pi") == 0 && !allow_pi) || (strcmp(tool, "agy") == 0 && !allow_agy)) continue;
+                    (strcmp(tool, "pi") == 0 && !allow_pi) || (strcmp(tool, "agy") == 0 && !allow_agy) ||
+                    (strcmp(tool, "chatgpt") == 0 && !allow_chatgpt)) continue;
                 const char *fpath = (const char *)sqlite3_column_text(st, 1);
                 const char *oid = (const char *)sqlite3_column_text(st, 2);
                 double fmtime = sqlite3_column_double(st, 8);
@@ -2459,7 +2476,8 @@ static int try_native_find(sqlite3 *db, const char *home, const char *data_dir, 
                 const char *tool = (const char *)sqlite3_column_text(st, 1);
                 if (!dpath || !tool) continue;
                 if ((strcmp(tool, "claude") == 0 && !allow_claude) || (strcmp(tool, "codex") == 0 && !allow_codex) ||
-                    (strcmp(tool, "pi") == 0 && !allow_pi) || (strcmp(tool, "agy") == 0 && !allow_agy)) continue;
+                    (strcmp(tool, "pi") == 0 && !allow_pi) || (strcmp(tool, "agy") == 0 && !allow_agy) ||
+                    (strcmp(tool, "chatgpt") == 0 && !allow_chatgpt)) continue;
                 bool dup = false;
                 for (size_t k = 0; k < unreadable_len; k++) if (strcmp(unreadable_paths[k], dpath) == 0) { dup = true; break; }
                 if (!dup) {
@@ -3029,6 +3047,67 @@ fail_cleanup:
     return ret;
 }
 
+/* ==================== Background ChatGPT Work Sync Trigger ==================== */
+
+static void maybe_spawn_bg_chatgpt_sync(const char *core_path, const char *home, const char *data_dir) {
+    const char *disabled = getenv("AGENT_SESSIONS_NO_AUTO_SYNC");
+    if (disabled && strcmp(disabled, "1") == 0) return;
+
+    char db_path[PATH_MAX], wal_path[PATH_MAX], auth_path[PATH_MAX], state_path[PATH_MAX], lock_path[PATH_MAX];
+    snprintf(db_path, sizeof(db_path), "%s/.codex/sqlite/codex.db", home);
+    snprintf(auth_path, sizeof(auth_path), "%s/.codex/auth.json", home);
+    struct stat db_st, auth_st;
+    if (stat(db_path, &db_st) != 0 || stat(auth_path, &auth_st) != 0) return;
+
+    double now = now_ms();
+    snprintf(lock_path, sizeof(lock_path), "%s/chatgpt-mirror/.sync.lock", data_dir);
+    struct stat lock_st;
+    if (stat(lock_path, &lock_st) == 0 && (now - stat_mtime_ms(&lock_st)) < 600000.0) return;
+
+    snprintf(state_path, sizeof(state_path), "%s/chatgpt-mirror/.sync-state.json", data_dir);
+    struct stat state_st;
+    bool due = false;
+    if (stat(state_path, &state_st) != 0) {
+        due = true;
+    } else {
+        double last_ms = stat_mtime_ms(&state_st);
+        if (now - last_ms < 300000.0) return; /* 5 min cooldown */
+        if (now - last_ms >= 1800000.0) {
+            due = true; /* 30 min archived check cooldown */
+        } else if (stat_mtime_ms(&db_st) > last_ms) {
+            due = true;
+        } else {
+            snprintf(wal_path, sizeof(wal_path), "%s/.codex/sqlite/codex.db-wal", home);
+            struct stat wal_st;
+            if (stat(wal_path, &wal_st) == 0 && stat_mtime_ms(&wal_st) > last_ms) due = true;
+        }
+    }
+    if (!due) return;
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        pid_t pid2 = fork();
+        if (pid2 == 0) {
+            int devnull = open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                dup2(devnull, STDIN_FILENO);
+                dup2(devnull, STDOUT_FILENO);
+                dup2(devnull, STDERR_FILENO);
+                if (devnull > 2) close(devnull);
+            }
+            setenv("AGENT_SESSIONS_NO_AUTO_SYNC", "1", 1);
+            char *sync_argv[] = { (char *)core_path, "sync", "chatgpt", "--quiet", NULL };
+            execv(core_path, sync_argv);
+            _exit(127);
+        }
+        _exit(0);
+    } else if (pid > 0) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+    }
+}
+
 /* ==================== Main Entrypoint ==================== */
 
 static const char *find_subcommand(int argc, char **argv) {
@@ -3131,7 +3210,10 @@ int main(int argc, char **argv) {
                 if (is_index_fresh(db, home, data_dir)) {
                     int rc = try_native_find(db, home, data_dir, argc, argv);
                     sqlite3_close(db);
-                    if (rc == 0) return 0;
+                    if (rc == 0) {
+                        maybe_spawn_bg_chatgpt_sync(core_path, home, data_dir);
+                        return 0;
+                    }
                 } else {
                     sqlite3_close(db);
                 }

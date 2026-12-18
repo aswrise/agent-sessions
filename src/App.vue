@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import MarkdownIt from "markdown-it";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { markdownItMath, renderMathHtml } from "./math.ts";
+import { renderMermaidSvg } from "./mermaid.ts";
 import { compareModels, shortModel } from "./models.ts";
 import { sourceCopy } from "./sourceCopy.ts";
 import {
@@ -47,6 +49,7 @@ const MODEL_CHIP_LIMIT = 20;
 const PREVIEW_DELAY_MS = 500;
 const PREVIEW_HIDE_DELAY_MS = 150;
 const markdown = new MarkdownIt({ breaks: true, html: false, linkify: true });
+markdown.use(markdownItMath);
 markdown.linkify.set({ fuzzyLink: false });
 const baseValidateLink = markdown.validateLink.bind(markdown);
 markdown.validateLink = (url: string) => baseValidateLink(url) || /^file:\/\/(?:localhost)?\//i.test(url.trim());
@@ -143,17 +146,125 @@ const filteredDetailTurns = computed(() => {
 const detailShellElement = ref<HTMLElement>();
 const detailContentElement = ref<HTMLElement>();
 let turnObserver: IntersectionObserver | undefined;
+let mermaidObserver: IntersectionObserver | undefined;
+let mermaidRenderEpoch = 0;
+let mathObserver: IntersectionObserver | undefined;
+let mathRenderEpoch = 0;
 let stopDetailResizeListeners: (() => void) | undefined;
 const codeCopyTimers = new Map<HTMLButtonElement, ReturnType<typeof setTimeout>>();
 let detailRequest = 0;
 
+function disconnectMermaidObserver(): void {
+  ++mermaidRenderEpoch;
+  mermaidObserver?.disconnect();
+  mermaidObserver = undefined;
+}
+
+async function renderMermaidBlockEl(block: HTMLElement, epoch: number): Promise<void> {
+  if (block.dataset.mermaidState !== "pending") return;
+  const code = block.querySelector("pre code")?.textContent ?? "";
+  const stage = block.querySelector<HTMLElement>(".mermaid-stage");
+  if (!stage || !code.trim()) {
+    block.dataset.mermaidState = "failed";
+    return;
+  }
+  block.dataset.mermaidState = "rendering";
+  const svg = await renderMermaidSvg(code);
+  if (epoch !== mermaidRenderEpoch || !block.isConnected) return;
+  if (svg) {
+    stage.innerHTML = svg;
+    block.dataset.mermaidState = "rendered";
+  } else {
+    block.dataset.mermaidState = "failed";
+  }
+}
+
+function observeMermaidBlocks(): void {
+  disconnectMermaidObserver();
+  const root = detailShellElement.value;
+  if (!root) return;
+  const blocks = [...root.querySelectorAll<HTMLElement>('.mermaid-block[data-mermaid-state="pending"]')];
+  if (!blocks.length) return;
+  const epoch = mermaidRenderEpoch;
+  if (typeof IntersectionObserver !== "function") {
+    for (const block of blocks) void renderMermaidBlockEl(block, epoch);
+    return;
+  }
+  mermaidObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const el = entry.target as HTMLElement;
+        mermaidObserver?.unobserve(el);
+        void renderMermaidBlockEl(el, epoch);
+      }
+    },
+    { rootMargin: "200px 0px" },
+  );
+  for (const block of blocks) mermaidObserver.observe(block);
+}
+
+function disconnectMathObserver(): void {
+  ++mathRenderEpoch;
+  mathObserver?.disconnect();
+  mathObserver = undefined;
+}
+
+async function renderMathEl(el: HTMLElement, epoch: number): Promise<void> {
+  if (el.dataset.mathState !== "pending") return;
+  const tex = el.querySelector(".math-source")?.textContent ?? "";
+  const stage = el.querySelector<HTMLElement>(".math-stage");
+  if (!stage || !tex.trim()) {
+    el.dataset.mathState = "failed";
+    return;
+  }
+  el.dataset.mathState = "rendering";
+  const html = await renderMathHtml(tex, el.dataset.mathDisplay === "1");
+  if (epoch !== mathRenderEpoch || !el.isConnected) return;
+  if (html) {
+    stage.innerHTML = html;
+    el.dataset.mathState = "rendered";
+  } else {
+    el.dataset.mathState = "failed";
+  }
+}
+
+function observeMathBlocks(): void {
+  disconnectMathObserver();
+  const root = detailShellElement.value;
+  if (!root) return;
+  const nodes = [...root.querySelectorAll<HTMLElement>('[data-math-state="pending"]')];
+  if (!nodes.length) return;
+  const epoch = mathRenderEpoch;
+  if (typeof IntersectionObserver !== "function") {
+    for (const node of nodes) void renderMathEl(node, epoch);
+    return;
+  }
+  mathObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const el = entry.target as HTMLElement;
+        mathObserver?.unobserve(el);
+        void renderMathEl(el, epoch);
+      }
+    },
+    { rootMargin: "200px 0px" },
+  );
+  for (const node of nodes) mathObserver.observe(node);
+}
+
 function disconnectTurnObserver(): void {
   turnObserver?.disconnect();
   turnObserver = undefined;
+  disconnectMermaidObserver();
+  disconnectMathObserver();
 }
 
 function observeDetailTurns(): void {
   disconnectTurnObserver();
+  observeMermaidBlocks();
+  observeMathBlocks();
   const turns = filteredDetailTurns.value;
   if (!turns.length) {
     activeTurnId.value = "";
@@ -196,6 +307,10 @@ function toggleTurnProgress(turnNumber: number): void {
   if (next.has(turnNumber)) next.delete(turnNumber);
   else next.add(turnNumber);
   expandedProgress.value = next;
+  void nextTick(() => {
+    observeMermaidBlocks();
+    observeMathBlocks();
+  });
 }
 
 function toggleSystemPrompt(turnNumber: number): void {
@@ -203,6 +318,10 @@ function toggleSystemPrompt(turnNumber: number): void {
   if (next.has(turnNumber)) next.delete(turnNumber);
   else next.add(turnNumber);
   expandedSystemPrompts.value = next;
+  void nextTick(() => {
+    observeMermaidBlocks();
+    observeMathBlocks();
+  });
 }
 
 function startDetailResize(event: PointerEvent): void {
@@ -277,6 +396,18 @@ async function copyCodeBlock(button: HTMLButtonElement): Promise<void> {
 function onDetailContentClick(event: MouseEvent): void {
   const target = event.target;
   if (target instanceof Element) {
+    const toggleBtn = target.closest<HTMLButtonElement>("[data-mermaid-toggle]");
+    if (toggleBtn) {
+      event.preventDefault();
+      const block = toggleBtn.closest<HTMLElement>(".mermaid-block");
+      if (block) {
+        const showSource = block.dataset.mermaidMode !== "source";
+        block.dataset.mermaidMode = showSource ? "source" : "";
+        toggleBtn.textContent = showSource ? "图表" : "源码";
+        toggleBtn.setAttribute("aria-pressed", showSource ? "true" : "false");
+      }
+      return;
+    }
     const copyBtn = target.closest<HTMLButtonElement>("[data-copy-code]");
     if (copyBtn) {
       event.preventDefault();
@@ -441,6 +572,7 @@ const tabs = computed<{ value: Tab; label: string }[]>(() => [
   { value: "codex", label: "codex" },
   { value: "pi", label: "pi" },
   { value: "agy", label: "agy" },
+  { value: "chatgpt", label: "chatgpt" },
   { value: "__star__", label: "★ 标记" },
   { value: "__arch__", label: "归档" },
 ]);
@@ -451,6 +583,7 @@ const tabCounts = computed<Record<Tab, number>>(() => ({
   codex: rows.value.filter((row) => !row.archived && row.tool === "codex").length,
   pi: rows.value.filter((row) => !row.archived && row.tool === "pi").length,
   agy: rows.value.filter((row) => !row.archived && row.tool === "agy").length,
+  chatgpt: rows.value.filter((row) => !row.archived && row.tool === "chatgpt").length,
   __star__: rows.value.filter((row) => !row.archived && row.starred).length,
   __arch__: rows.value.filter((row) => row.archived).length,
 }));
@@ -1532,6 +1665,7 @@ onBeforeUnmount(() => {
   --hover:rgba(139,156,255,.055);--chip:rgba(255,255,255,.055);
   --input-bg:rgba(255,255,255,.035);--input-line:rgba(255,255,255,.09);
   --code-bg:#171a24;--inline-code-bg:rgba(255,255,255,.075);--inline-code-border:rgba(255,255,255,.09);
+  --mermaid-surface:#1f2433;--mermaid-border:#4f5873;--mermaid-group-bg:#12151f;--mermaid-group-border:#424b63;--mermaid-group-hdr:#1b202e;--mermaid-line:#848ca3;
   --table-stripe:rgba(255,255,255,.02);--table-head:rgba(255,255,255,.035);
   --font-mono:"Berkeley Mono",ui-monospace,"SF Mono","JetBrains Mono","Cascadia Code",Menlo,Consolas,monospace;
   --star-wash:rgba(139,156,255,.07);--ease-out:cubic-bezier(.23,1,.32,1);color-scheme:dark}
@@ -1541,6 +1675,7 @@ onBeforeUnmount(() => {
   --hover:rgba(69,85,190,.045);--chip:rgba(30,35,50,.055);
   --input-bg:#fafbfc;--input-line:rgba(25,30,45,.12);
   --code-bg:#f6f7fa;--inline-code-bg:rgba(30,38,60,.06);--inline-code-border:rgba(30,38,60,.08);
+  --mermaid-surface:#ffffff;--mermaid-border:#96a1b5;--mermaid-group-bg:#eef1f6;--mermaid-group-border:#a5afc2;--mermaid-group-hdr:#e2e6f0;--mermaid-line:#646d82;
   --table-stripe:rgba(24,30,48,.018);--table-head:#f7f8fb;
   --star-wash:rgba(89,109,232,.075);color-scheme:light}
 *{box-sizing:border-box}
@@ -1843,6 +1978,43 @@ tr.pinned .pinbtn{color:var(--lime)}
 #detail .prose .code-copy:hover{color:var(--paper);border-color:var(--graphite)}
 #detail .prose .code-copy:focus-visible{outline:2px solid var(--lime);outline-offset:1px}
 #detail .prose .code-copy.copied{color:#3fb97c;border-color:color-mix(in srgb,#3fb97c 40%,var(--obsidian))}
+#detail .prose .mermaid-toolbar{position:absolute;top:8px;right:8px;z-index:1;display:inline-flex;align-items:center;gap:6px}
+#detail .prose .mermaid-toolbar .code-copy{position:static}
+#detail .prose .mermaid-toggle{height:28px;padding:0 9px;border:1px solid var(--obsidian);border-radius:7px;
+  background:var(--carbon);color:var(--ash);font-size:11.5px;line-height:1;cursor:pointer;opacity:0;
+  transition:opacity 140ms ease,color 120ms ease,border-color 120ms ease}
+#detail .prose .mermaid-block:hover .mermaid-toggle,
+#detail .prose .mermaid-toggle:focus-visible,
+#detail .prose .mermaid-block[data-mermaid-mode="source"] .mermaid-toggle{opacity:1}
+#detail .prose .mermaid-toggle:hover{color:var(--paper);border-color:var(--graphite)}
+#detail .prose .mermaid-block:not([data-mermaid-state="rendered"]) .mermaid-toggle,
+#detail .prose .mermaid-block:not([data-mermaid-state="rendered"]) .mermaid-stage{display:none}
+#detail .prose .mermaid-block[data-mermaid-state="rendered"]:not([data-mermaid-mode="source"]) pre{display:none}
+#detail .prose .mermaid-block[data-mermaid-mode="source"] .mermaid-stage{display:none}
+#detail .prose .mermaid-stage{padding:18px 16px 14px;overflow-x:auto}
+#detail .prose .mermaid-stage svg{display:block;max-width:100%;height:auto;margin:0 auto}
+#detail .prose .mermaid-stage svg g.subgraph>rect:first-child{fill:var(--mermaid-group-bg);stroke:var(--mermaid-group-border);stroke-width:1.45px}
+#detail .prose .mermaid-stage svg g.subgraph>rect:nth-child(2){fill:var(--mermaid-group-hdr);stroke:var(--mermaid-group-border);stroke-width:1.45px}
+#detail .prose .mermaid-stage svg g.node rect,
+#detail .prose .mermaid-stage svg g.node polygon,
+#detail .prose .mermaid-stage svg g.node circle,
+#detail .prose .mermaid-stage svg g.node ellipse,
+#detail .prose .mermaid-stage svg g.node path{stroke:var(--mermaid-border);stroke-width:1.35px}
+#detail .prose .mermaid-stage svg g.node rect{rx:6px;ry:6px}
+#detail .prose .mermaid-stage svg g.node{filter:drop-shadow(0 1px 2px rgba(16,18,24,.07))}
+#detail .prose .mermaid-stage svg polyline.edge{stroke-width:1.3px}
+.math-block{margin:1em 0 1.15em;padding:12px 16px;overflow-x:auto;text-align:center;
+  border:1px solid var(--obsidian);border-radius:10px;background:var(--code-bg);color:var(--paper)}
+.math-block .math-stage{display:block;font-size:1.08em;line-height:1.5}
+.math-block .math-source{display:block;text-align:left;white-space:pre-wrap;font-family:var(--font-mono);
+  font-size:12.5px;line-height:1.5;color:var(--bone);background:none;border:0;padding:0}
+.math-inline{display:inline;vertical-align:baseline}
+.math-inline.math-inline-display{display:block;margin:.6em 0;text-align:center;overflow-x:auto}
+.math-inline .math-source{font-family:var(--font-mono);font-size:.9em}
+[data-math-state="rendered"]>.math-source{display:none}
+[data-math-state]:not([data-math-state="rendered"])>.math-stage{display:none}
+.math-stage math{color:inherit;font-size:1em}
+.math-stage mfrac{padding:0 .12em}
 #detail .prose pre{margin:0;padding:15px 18px;overflow-x:auto;border-radius:0;background:transparent;
   font-family:var(--font-mono);font-size:12.5px;line-height:1.48;color:var(--bone);white-space:pre}
 #detail .prose pre code{font-family:inherit;font-size:inherit;background:none;border:0;padding:0}

@@ -7,11 +7,14 @@ import { parseDashboardSettings, isStatus, isTool, type MarkPatch, type SearchEn
 import { withResumeCommand } from "./resume.ts";
 import { homeDirectory } from "./paths.ts";
 
+export type EmbeddedAssets = Record<string, { contentType: string; body: string }>;
+
 type ServerOptions = {
   catalog: SessionCatalog;
   port?: number;
   nonce?: string;
   html?: string;
+  assets?: EmbeddedAssets;
   platform?: NodeJS.Platform;
   home?: string;
 };
@@ -49,6 +52,7 @@ export function startServer(options: ServerOptions): Bun.Server<undefined> {
   const catalog = options.catalog;
   const nonce = options.nonce ?? crypto.randomUUID();
   const html = options.html ?? "<!doctype html><html lang=\"zh-CN\"><body><div id=\"app\"></div></body></html>";
+  const assets = options.assets ?? {};
   const platform = options.platform ?? process.platform;
   const home = options.home ?? homeDirectory();
   return Bun.serve({
@@ -62,6 +66,15 @@ export function startServer(options: ServerOptions): Bun.Server<undefined> {
           return url.searchParams.get("nonce") === nonce ? json({ ok: true, nonce }) : json({ error: "Not found" }, 404);
         if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html"))
           return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
+        if (request.method === "GET" && url.pathname.startsWith("/assets/")) {
+          const asset = assets[url.pathname];
+          if (asset) {
+            return new Response(asset.body, {
+              headers: { "content-type": asset.contentType, "cache-control": "public, max-age=31536000, immutable" },
+            });
+          }
+          return json({ error: "Not found" }, 404);
+        }
         if (request.method === "GET" && url.pathname === "/api/settings") return Response.json(catalog.getSettings(), { headers: { "cache-control": "no-store" } });
         if (request.method === "POST" && url.pathname === "/api/settings") {
           const value = await body(request);
