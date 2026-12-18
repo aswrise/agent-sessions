@@ -1915,11 +1915,14 @@ tr.pinned .pinbtn{color:var(--lime)}
 #detail .detail-turns{display:grid;gap:24px}
 #detail .turn-card{border:1px solid var(--obsidian);border-radius:14px;background:var(--carbon);
   overflow:hidden;scroll-margin-top:72px}
-#detail .turn-prompt{padding:16px 28px;background:var(--surface-subtle);border-bottom:1px solid var(--obsidian);
+#detail .turn-prompt{padding:16px 28px;background:color-mix(in srgb,var(--lime) 10%,var(--carbon));
+  border-bottom:1px solid color-mix(in srgb,var(--lime) 20%,var(--obsidian));
   display:grid;grid-template-columns:28px minmax(0,1fr);gap:10px;align-items:baseline}
+#detail .turn-prompt.is-system{background:var(--surface-subtle);border-bottom-color:var(--obsidian)}
 #detail .turn-prompt.is-collapsed{padding:11px 28px}
 #detail .turn-prompt:last-child{border-bottom:0}
 #detail .turn-num{font:600 11px/1 var(--font-mono);color:var(--ash);user-select:none}
+#detail .turn-prompt:not(.is-system) .turn-num{color:var(--lime)}
 #detail .turn-prompt .prose{--prose-size:14.5px;--prose-lh:1.68;color:var(--paper);font-weight:460}
 #detail .turn-system-wrap{min-width:0}
 #detail .turn-system-btn{display:inline-flex;align-items:baseline;gap:7px;max-width:100%;padding:1px 0;border:0;
